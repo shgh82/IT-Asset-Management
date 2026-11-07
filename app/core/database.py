@@ -101,8 +101,8 @@ CREATE TABLE IF NOT EXISTS departments (
 -- to exactly one mandatory department.
 -- ------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS employees (
-    employee_code TEXT NOT NULL UNIQUE,
     id            INTEGER PRIMARY KEY,
+    employee_code TEXT NOT NULL UNIQUE,
     full_name     TEXT NOT NULL,
     phone         TEXT,
     department_id INTEGER NOT NULL

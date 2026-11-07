@@ -130,6 +130,18 @@ class SearchTests(EquipmentRepositoryTestCase):
         found_by_code = self.repository.search_by_text("0001")
         self.assertEqual(len(found_by_code), 1)
 
+    def test_search_also_matches_the_category(self):
+        """A user word like 'printer' must find category PRINTER rows."""
+        self.repository.add(
+            self.make_equipment(
+                asset_code="PR-0001",
+                name="Office LaserJet",
+                category=EquipmentCategory.PRINTER.value,
+            )
+        )
+        found = self.repository.search_by_text("printer")
+        self.assertEqual([item.asset_code for item in found], ["PR-0001"])
+
     def test_search_without_match_returns_empty_list(self):
         self.repository.add(self.make_equipment())
         self.assertEqual(self.repository.search_by_text("monitor"), [])

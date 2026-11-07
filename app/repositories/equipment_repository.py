@@ -67,13 +67,15 @@ _SQL_UPDATE_EQUIPMENT = """
     WHERE id = ?
 """
 
-# LIKE searches across the descriptive columns; the search term itself is
-# always bound as a parameter, and the % wildcards are added on the term.
+# LIKE searches across the descriptive columns and the category; the
+# search term itself is always bound as a parameter, and the % wildcards
+# are added wrapper-free around the term inside the method below.
 _SQL_SEARCH_EQUIPMENT = (
     _SELECT
     + """
     WHERE asset_code LIKE ?
        OR name LIKE ?
+       OR category LIKE ?
        OR brand LIKE ?
        OR model LIKE ?
        OR serial_number LIKE ?
@@ -210,14 +212,14 @@ class EquipmentRepository:
         return self.get(equipment.id)
 
     def search_by_text(self, term: str) -> list[Equipment]:
-        """Return equipment that matches ``term`` in a descriptive column.
+        """Return equipment that matches ``term`` in a searchable column.
 
         The match is a partial, case-insensitive match on asset code,
-        name, brand, model or serial number (SQLite's LIKE is already
-        case-insensitive for plain text).
+        name, category, brand, model or serial number (SQLite's LIKE is
+        already case-insensitive for plain text).
         """
         pattern = f"%{term}%"
-        parameters = (pattern, pattern, pattern, pattern, pattern)
+        parameters = (pattern,) * 6
         rows = self._connection.execute(
             _SQL_SEARCH_EQUIPMENT, parameters
         ).fetchall()

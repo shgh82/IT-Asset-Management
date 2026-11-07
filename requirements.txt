@@ -1,0 +1,4 @@
+# Milestone 01 requires no third-party packages.
+# Everything is built with the Python (3.11+) standard library:
+#   sqlite3, dataclasses, enum, datetime, unittest, tempfile, pathlib.
+# Install the requirements file only if future milestones add dependencies.

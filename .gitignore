@@ -1,0 +1,15 @@
+# Folders / files Python creates automatically
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+
+# The real application database (data/.gitkeep stays versioned)
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/*.sqlite

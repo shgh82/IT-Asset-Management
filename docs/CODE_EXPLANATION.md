@@ -8,7 +8,7 @@ explain the whole code base during a presentation.
 
 ## Reading order suggestion
 
-1. `app/core` (foundation)
+1. `app/core` (foundation: config, database, migrations, exceptions)
 2. `app/models` (data descriptions)
 3. `app/repositories` (database work)
 4. `app/validators` (input rules)
@@ -20,259 +20,368 @@ explain the whole code base during a presentation.
 
 ## app/core/config.py
 
-**Responsibility:** decide *where* the database file is and *which* date
-format the application uses — in exactly one module.
+**Responsibility:** decide *which database* and *which environment* the
+application uses — in exactly one module. It also owns the central date
+format.
 
 **Important contents**
 
 | Name | Kind | Input → Output | Purpose |
 |---|---|---|---|
-| `DATE_FORMAT` | constant | — | `"%Y-%m-%d"`; imported by the validator, so all modules use one date format. |
-| `AppConfig` | frozen dataclass | — | Currently holds one field: `database_path`. |
-| `default_config()` | function | nothing → `AppConfig` | Computes the project root from this file's location (`parents[2]`), returns `data/it_asset_management.db` inside it. |
-| `load_config()` | function | nothing → `AppConfig` | Returns the default, or uses the environment variable `IT_ASSET_MANAGEMENT_DB` when set (manual override without touching code). |
+| `DATE_FORMAT` | constant | — | `"%Y-%m-%d"`; imported by validators, so all modules use one business-date format. |
+| `AppConfig` | frozen dataclass | — | Holds `database_url` and `environment`; properties `is_production` and `is_sqlite`; `__repr__` hides the password. |
+| `default_database_path()` | function | nothing → `Path` | Returns `<project>/data/it_asset_management.db`. |
+| `sqlite_url(path)` | function | `Path` → `str` | Builds `sqlite:///...` with a POSIX path. |
+| `_load_dotenv_file(path)` | helper | `Path` → nothing | Loads simple `KEY=value` lines from `.env`; existing environment variables win via `os.environ.setdefault`. |
+| `load_config()` | function | nothing → `AppConfig` | Reads `APP_ENV` and `DATABASE_URL`; falls back to the legacy SQLite path variable and then the default file. Rejects unknown environments and production+SQLite. |
 
-**Depends on:** only the standard library (`dataclasses`, `pathlib`, `os`).
-**Why separate:** every other module needs the same answers; and tests must
-be able to pass their own (temporary) database paths instead.
+**Resolution order for the database:** `DATABASE_URL` → legacy
+`IT_ASSET_MANAGEMENT_DB` (SQLite path) → default SQLite file.
 
----
+**Why separate:** every layer needs the same answers; tests can construct
+their own `Database` without touching global configuration. The production
+guard is enforced at startup, not left to documentation.
 
-## app/core/database.py
-
-**Responsibility:** the SQL schema (all five tables) and safe connections.
-Everything SQL-structural lives here once — no other module creates
-tables or invents connections.
-
-**Important contents**
-
-| Name | Kind | Input → Output | Purpose |
-|---|---|---|---|
-| `_check_clause(column_name, allowed_values)` | helper | list of values → SQL fragment string | Builds `CHECK (col IN ('A','B',...))` from the domain enums (values come from our own enums, never from user input, so formatting is safe). |
-| `SCHEMA_SQL` | constant string | — | The complete `CREATE TABLE/INDEX` script, documented inline; `IF NOT EXISTS` makes it repeatable. |
-| `create_connection(database_path)` | function | Path → `sqlite3.Connection` | Opens a connection with `sqlite3.Row` rows (readable by name) and `PRAGMA foreign_keys = ON` (SQLite's foreign keys are off by default *per connection*!). |
-| `init_database(database_path)` | function | Path → nothing | Runs `SCHEMA_SQL` on a temporary connection and closes it. Called by the demo and by every test; safe to call repeatedly. |
-
-**Depends on:** `sqlite3`, `app.models.equipment`, `app.models.maintenance`
-(reads the fixed values for the CHECK constraints), `pathlib`.
-**Why separate:** "how the database looks" and "how it is opened safely"
-are infrastructure; they must exist before the smallest repository.
+**Depends on:** standard library + SQLAlchemy's URL parser
+(`make_url`) + `ConfigurationError`.
 
 ---
 
 ## app/core/exceptions.py
 
-**Responsibility:** the small, shared exception family used by all layers.
+**Responsibility:** the shared exception family used by all layers.
 
-| Name | Kind | Raised by | Message style |
-|---|---|---|---|
-| `AppError` | base class | — | Base for every *expected* error (the future UI can catch all of them with one `except`). |
-| `ValidationError` | exception | validators, service | One sentence telling the user what to fix. |
-| `NotFoundError` | exception | service, repository | Says which ID was not found. |
-| `DatabaseError` | exception | repository | Translates `sqlite3.IntegrityError` (constraint violation) into plain language; the original error is preserved with `raise ... from error`. |
+| Name | Raised by | Meaning |
+|---|---|---|
+| `AppError` | — | Base class for expected application errors. |
+| `ConfigurationError` | `config.py`, `Database.__init__` | Unsafe/invalid configuration (e.g. production + SQLite, invalid URL). |
+| `ValidationError` | validators, services | Input breaks a business rule. |
+| `NotFoundError` | services, repositories | A requested record does not exist. |
+| `DatabaseError` | repositories | A database constraint rejected a write (UNIQUE, CHECK, FK, partial index). |
 
-**Why separate:** layers should speak one "error language"; the UI becomes
-simple (`except ValidationError`).
+**Why separate:** the future UI can catch one base class for friendly
+messages and let real bugs crash loudly.
 
 ---
 
-## app/models/equipment.py
+## app/core/database.py
 
-**Responsibility:** describe an equipment item + own the fixed status and
-category values. Pure description: no database access, no validation.
+**Responsibility:** the SQLAlchemy table definitions, the engine, safe
+connections/transactions, and database-specific session setup. Everything
+SQL-structural lives here once.
 
 **Important contents**
 
 | Name | Kind | Purpose |
 |---|---|---|
-| `EquipmentStatus` | Enum | 4 lifecycle values: `IN_STOCK`, `ASSIGNED`, `IN_REPAIR`, `RETIRED`. |
-| `EquipmentCategory` | Enum | 7 category values (LAPTOP ... OTHER). Both the schema and the validator import them → single source of truth. |
-| `DEFAULT_EQUIPMENT_STATUS` | constant | `IN_STOCK`; used by the schema default and the validator. |
-| `Equipment` | dataclass | All 14 fields. The first five fields (asset_code, name, category, purchase_date, status) have no default → creating the object fails fast when mandatory data is missing. `id`, `created_at`, `updated_at` default to `None` until the database fills them. |
+| `metadata` | `MetaData` | Shared registry; all tables attach to it. |
+| `_fixed_values(enum_class)` | helper | Turns an enum into a quoted list for CHECK constraints (values come from our own enums, never user input). |
+| `equipment`, `departments`, `employees`, `assignments`, `maintenance_requests` | `Table` objects | The five tables, with columns, keys, CHECK constraints and indexes. |
+| `uq_active_assignment_per_equipment` | partial unique `Index` | At most one open assignment per equipment item (`WHERE returned_at IS NULL`). |
+| `_enable_sqlite_foreign_keys(...)` | event hook | Runs `PRAGMA foreign_keys = ON` on every SQLite connection. |
+| `_set_postgres_utc(...)` | event hook | Runs `SET TIME ZONE 'UTC'` on every PostgreSQL connection. |
+| `Database` | class | Owns the engine; `initialize()`, `connect()`, `transaction()`, `dispose()`, `dialect_name`, `engine`. |
 
-**Depends on:** `dataclasses`, `enum`, `typing` — nothing project-internal.
-**Why separate:** if the model carried database knowledge, testing rules
-and rendering would get tangled; and several layers read the enums.
+**`Database.initialize()`** runs `metadata.create_all(engine)` (idempotent)
+and then `migrate_schema(engine)`, returning the list of columns added by
+the legacy migration. Fresh databases need no columns, so the list is
+empty.
 
-## app/models/employee.py / app/models/department.py
+**`Database.connect()`** opens a short read connection and closes it.
+**`Database.transaction()`** wraps `engine.begin()`: commit on success,
+rollback on exception.
 
-Same idea, smaller tables: `Employee(employee_code, full_name,
-department_id, phone, id)` and `Department(name, id)`. `id` defaults to
-`None` because the database assigns it. **Depends on:** standard library
-only. **Why separate models:** departments and employees have their own
-tables and repositories; one file per entity keeps imports obvious.
+**Why SQLAlchemy Core, not the ORM:** the project already has dataclasses
+and repositories; Core gives portable SQL, foreign keys, transactions and
+row locks without replacing that structure.
 
-## app/models/maintenance.py
+**Depends on:** SQLAlchemy, `app.models.*` enums, `ConfigurationError`.
 
-**Responsibility:** the fixed `MaintenanceStatus` (OPEN, IN_PROGRESS,
-COMPLETED, CANCELLED) and `MaintenancePriority` (LOW, MEDIUM, HIGH) enums +
-their default-value constants. Milestone 01 has the *table* but no
-maintenance workflow yet; the schema needs the fixed values now, and the
-next milestone replaces this module with the full model. A documented
-deviation from the suggested structure (see ARCHITECTURE.md § 6).
+---
+
+## app/core/migrations.py
+
+**Responsibility:** upgrade a Phase 01 database without losing history.
+
+**Important contents**
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `ASSIGNMENT_MIGRATION_COLUMNS` | dict | Four new assignment columns and their portable SQL definitions. |
+| `ASSIGNMENT_MIGRATION_INDEXES` | tuple | `CREATE INDEX IF NOT EXISTS` statements for employee history and overdue lookup. |
+| `migrate_schema(engine)` | function | Inspects `assignments`, adds only missing columns, creates the indexes, returns applied column names. |
+
+The migration is **additive** (no deletes, no dropped columns), **idempotent**
+(second run does nothing) and **portable** (same DDL on SQLite/PostgreSQL).
+It intentionally uses one `engine.begin()` connection so inspection and
+alteration happen together and the connection closes before tests delete
+temporary files on Windows.
+
+**Why no Alembic:** Phase 01 had no migration framework; this phase adds
+only four columns and two indexes. A small, auditable function is enough
+for the course project. Rollback steps are in
+[DATABASE_DESIGN.md](DATABASE_DESIGN.md#12-migration-from-phase-01).
+
+---
+
+## app/models/equipment.py
+
+**Responsibility:** describe an equipment item and own the fixed status and
+category values. No database access, no validation.
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `EquipmentStatus` | Enum | `IN_STOCK`, `ASSIGNED`, `IN_REPAIR`, `RETIRED`. |
+| `EquipmentCategory` | Enum | 7 category values (`LAPTOP` … `OTHER`). |
+| `DEFAULT_EQUIPMENT_STATUS` | constant | `IN_STOCK`; used by schema default and validator. |
+| `Equipment` | dataclass | 14 fields; mandatory ones have no default, `id`/timestamps default to `None`. |
+
+## app/models/assignment.py
+
+**Responsibility:** describe one assignment and calculate its status.
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `AssignmentStatus` | Enum | `ACTIVE`, `OVERDUE`, `RETURNED` — **derived**, never stored. |
+| `EquipmentCondition` | Enum | `NEW`, `GOOD`, `FAIR`, `POOR`, `DAMAGED`. |
+| `DEFAULT_DELIVERY_CONDITION` | constant | `GOOD`; only for migrating legacy rows. |
+| `Assignment` | dataclass | Equipment/employee IDs, assigned/returned timestamps, expected date, delivery/return conditions, notes, ID. |
+| `Assignment.get_status(today=None)` | method | Returned if `returned_at` set; overdue if open and expected date is before the reference day; otherwise active. |
+| `Assignment.is_overdue(today=None)` | method | Convenience wrapper around `get_status`. |
+| `AssignmentDetails` | dataclass | An assignment plus `asset_code`, `equipment_name`, `employee_code`, `employee_name`; `status` property calls `get_status()`. |
+
+**Why status is calculated:** storing a status creates a second source of
+truth that can contradict the dates. The calculation makes `OVERDUE`
+automatic and `RETURNED` impossible to fake.
+
+## app/models/employee.py / department.py / maintenance.py
+
+Small dataclasses and fixed enums for the remaining tables. Employee and
+department have no timestamps in this schema. Maintenance stays schema-only
+until its own phase; its enums are needed now by the CHECK constraints.
 
 ## app/models/__init__.py
 
-Re-exports the models and enums for convenience (`from app.models import
-Equipment`). Cosmetic only; the package files themselves are where the
-definitions live. **Why it exists:** nicer import statements without
-hiding where things are defined.
+Re-exports the models/enums for convenient imports. Cosmetic only; the
+definitions live in their own modules.
+
+---
+
+## app/repositories/base.py
+
+**Responsibility:** one place that decides who owns a transaction.
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `BaseRepository` | class | Stores the `Database`; provides `_read_connection(connection=None)` and `_write_connection(connection=None)`. |
+| `parse_datetime(value)` | function | Converts validated text/datetime to a `datetime` for SQLAlchemy `DateTime` columns. |
+| `format_datetime(value)` | function | Converts a database datetime back to `YYYY-MM-DD HH:MM:SS` text for the models. |
+
+**Connection rule:** without a connection, a read opens its own short
+connection and a write opens its own committing transaction. With a
+connection, the caller owns commit/rollback/close. This is what allows the
+assignment service to group writes safely.
 
 ---
 
 ## app/repositories/equipment_repository.py
 
-**Responsibility:** the ONLY module that knows how equipment rows are
-stored: SQL statements, parameters, row ↔ model conversion.
+**Responsibility:** the only module that knows how equipment rows are
+stored. It uses SQLAlchemy expressions, never string-concatenated SQL.
 
-**Important contents**
+**Methods:** `add(equipment)`, `get(id, connection=None, for_update=False)`,
+`get_by_asset_code(code)`, `list_all()`, `update(equipment)`,
+`search_by_text(term)`, `filter_by(category, status)`.
 
-| Name | Kind | Input → Output | Purpose |
-|---|---|---|---|
-| SQL constants (`_SQL_INSERT_EQUIPMENT`, `_SELECT`, `_SQL_SELECT_BY_ID`, `_SQL_UPDATE_EQUIPMENT`, ...) | strings | — | All statements in one place, all parameterized with `?`. |
-| `_row_to_equipment(row)` | helper | `sqlite3.Row` → `Equipment` | Column-name based conversion; keeps SQL out of the model. |
-| `EquipmentRepository` | class | connection in constructor | All methods run on this one connection. |
-
-**Methods:** `add(equipment) → Equipment` (inserts, commits, then re-reads
-the row so the returned object contains the database-generated id and
-timestamps), `get(id) → Equipment | None`, `get_by_asset_code(code) →
-Equipment | None`, `list_all() → list[Equipment]` (sorted by asset code),
-`update(equipment) → Equipment` (writes all business columns, sets
-`updated_at = datetime('now')` in the SQL, raises `NotFoundError` when the
-ID is unknown), `search_by_text(term) → list[Equipment]` (case-insensitive
-partial match, see ALGORITHMS.md), `filter_by(category, status) →
-list[Equipment]` (WHERE clause is assembled from fixed fragments, values
-bound as parameters).
-
-**Error handling:** write operations catch `sqlite3.IntegrityError`,
-`rollback()` the failed statement and re-raise as `DatabaseError` with a
-readable message. Nothing is committed unless the statement succeeded.
-
-**Depends on:** `sqlite3`, `app.core.exceptions`, `app.models.equipment`.
-**Why separate:** SQL in one layer; services and future UI never see it.
-
-## app/repositories/department_repository.py
-
-`add`/`get`/`get_by_name`/`list_all`/`delete` for departments. `delete`
-raises `NotFoundError` for unknown IDs and `DatabaseError` when employees
-still reference the department (`ON DELETE RESTRICT` blocks the DELETE).
-**Why a delete method exists here but not for equipment:** departments are
-referenced with RESTRICT directly, and the milestone explicitly discusses
-the "delete a department" event; equipment deletion is *forbidden* even at
-service level (soft-delete only).
+- `add` inserts, then re-reads the row so the returned object contains the
+  database-generated ID and timestamps.
+- `update` writes all business columns and sets `updated_at = func.now()`;
+  zero affected rows raises `NotFoundError`.
+- `search_by_text` builds an `OR` of `ilike('%term%')` over asset code,
+  name, category, brand, model and serial number. `ilike` works
+  case-insensitively on SQLite and PostgreSQL.
+- Every write catches SQLAlchemy `IntegrityError` and raises
+  `DatabaseError` with a readable message.
 
 ## app/repositories/employee_repository.py
 
-`add`/`get`/`get_by_code`/`list_all`. Deliberately **no delete method**:
-employee rows keep assignment history meaningful. Same error translation
-as the other repositories.
+`add`, `get`, `get_by_code`, `list_all`. Deliberately **no delete method**:
+assignment history must keep making sense (foreign keys also restrict
+deletion). Writes translate integrity errors.
+
+## app/repositories/department_repository.py
+
+`add`, `get`, `get_by_name`, `list_all`, `delete`. Deleting a department
+that still has employees raises `DatabaseError` through the RESTRICT
+foreign key.
+
+## app/repositories/assignment_repository.py
+
+**Responsibility:** store and retrieve assignment rows, including joined
+history views. Business rules stay in the service.
+
+| Method | Purpose |
+|---|---|
+| `add(assignment, connection=None)` | Insert; returns the stored row. The partial unique index violation becomes `DatabaseError`. |
+| `get(id, connection=None, for_update=False)` | Fetch one assignment; optional row lock. |
+| `get_active_for_equipment(equipment_id, ..., for_update=False)` | Fetch the open assignment, if any. |
+| `update_return(assignment, connection=None)` | Write only `returned_at`, `condition_at_return`, `return_notes`; preserve original facts; unknown ID → `NotFoundError`. |
+| `list_all_details()` | All assignments with names, newest first. |
+| `list_by_equipment(id)` | Equipment history with names, newest first. |
+| `list_by_employee(id)` | Employee history with names, newest first. |
+| `list_active()` | Every open assignment. |
+| `list_active_for_employee(id)` | Equipment currently held by one employee. |
+| `list_overdue(today)` | Open rows whose expected date is before `today`. |
+
+**Helpers:** `_details_select()` builds one reusable JOIN over assignments,
+equipment and employees. `_row_to_assignment`, `_row_to_details` and
+`_assignment_values` keep conversion in one place.
 
 ---
 
 ## app/validators/equipment_validator.py
 
-**Responsibility:** THE single source of truth for "is this equipment data
-acceptable?" plus input normalization. Pure functions, no database.
+**Responsibility:** the single source of truth for "is this equipment data
+acceptable?" plus normalization. Pure functions, no database.
 
-**Important contents**
+Key functions: `validate_equipment_data(data)` (complete record),
+`validate_equipment_filters(category, status)`, and private helpers for
+required/optional text, enum choices, dates and prices.
 
-| Name | Kind | Input → Output | Purpose |
-|---|---|---|---|
-| `REQUIRED_FIELDS`, `OPTIONAL_FIELDS`, `EQUIPMENT_FIELDS` | constants | — | The allowed fields, defined once; the unknown-field check rejects typos like `colour`. |
-| `validate_equipment_data(data)` | function | dict → normalized dict | See ALGORITHMS.md § 8 for the step list. Raises `ValidationError` with a user-readable message. |
-| `validate_equipment_filters(category, status)` | function | 2 values → dict | Validates filter criteria (both empty → error). |
-| `_require_text`, `_optional_text` | helpers | — | Trim whitespace; blank required field → error; blank optional field → `None`. |
-| `_require_choice`, `_check_choice_value` | helpers | — | Enum lookup (`EquipmentStatus(value)`); any unknown value → error listing the valid ones. |
-| `_require_date`, `_optional_date`, `_validated_date_text` | helpers | — | `datetime.strptime(text, DATE_FORMAT)`; catches wrong format *and* impossible dates (2024-13-40). |
-| `_optional_price` | helper | — | Accepts `int`/`float`/numeric strings (bools rejected explicitly), converts to `float`, rejects negatives and non-numbers. |
+Normalization: strings are trimmed; empty optionals become `None`; a
+missing status becomes `IN_STOCK`; dates are parsed with the central
+`DATE_FORMAT`; warranty-before-purchase is rejected; prices accept numeric
+strings but reject bools and negatives; unknown fields are rejected.
 
-Normalization details worth remembering: strings are `.strip()`ed;
-empty optionals become `None`; a missing `status` becomes
-`DEFAULT_EQUIPMENT_STATUS`; the cross-field rule "warranty may not end
-before purchase" lives here.
+## app/validators/assignment_validator.py
 
-**Depends on:** `app.core.config.DATE_FORMAT`, `app.core.exceptions`,
-`app.models.equipment`.
-**Why separate:** validation is pure logic — instantly testable, and
-identical for creation and update because services always validate the
-*complete merged record*.
+**Responsibility:** check and normalize assignment/return input. No
+database.
+
+| Function | Input → Output | Rules |
+|---|---|---|
+| `validate_new_assignment(data)` | dict → normalized dict | Required positive integer IDs; required condition; optional `assigned_at` defaults to current UTC; optional expected date; expected date cannot be before assignment date; notes trimmed; unknown fields and a caller-supplied `status` are rejected. |
+| `validate_return_data(assignment, data)` | assignment + dict → normalized dict | Required return condition; optional `returned_at` defaults to now; return cannot be before `assigned_at`; unknown fields/status rejected. |
+| `validate_assignment_id(value)` | value → positive int | Used by service read methods. |
+| `validate_report_date(value)` | value → ISO date string | Accepts `None` (today), `date`, `datetime` or `YYYY-MM-DD`; rejects other formats. |
+
+**Why `status` is rejected:** status is derived from dates, so accepting
+it as input would let a caller create contradictory data.
+
+**Datetime normalization:** timezone-aware input is converted to UTC and
+stored as naive text (`YYYY-MM-DD HH:MM:SS`); date-only input becomes
+midnight. This matches the database's UTC convention.
 
 ---
 
 ## app/services/equipment_service.py
 
-**Responsibility:** the business workflows of the Asset Management module.
-It is the layer the future UI will call.
+**Responsibility:** business workflows for the Asset Management module.
 
-**Important contents**
+| Method | Business rules |
+|---|---|
+| `create_equipment(data)` | Validate; reject a new item created directly as `ASSIGNED`; asset code must be unused; insert. |
+| `get_equipment(id)` | Missing ID → `NotFoundError`. |
+| `list_equipment()` | Plain list. |
+| `search_equipment(term)` | Blank term → `ValidationError` (use `list_equipment` for everything). |
+| `filter_equipment(category, status)` | At least one filter; values validated. |
+| `update_equipment(id, changes)` | Load; reject manual transitions into/out of `ASSIGNED`; merge changes into existing record; validate the complete result; asset code must be free for this item; update. |
+| `deactivate_equipment(id)` | Missing → `NotFoundError`; already retired → `ValidationError`; currently assigned → `ValidationError` (return it first); otherwise status `RETIRED`. |
 
-| Method | Input → Output | Business rules applied |
-|---|---|---|
-| `create_equipment(data: dict)` | dict → `Equipment` | validate → asset code unused (else `ValidationError`) → repository.add |
-| `get_equipment(id)` | int → `Equipment` | missing ID → `NotFoundError` |
-| `list_equipment()` | nothing → list | plain listing |
-| `search_equipment(term)` | text → list | blank term → `ValidationError` (use `list_equipment` for "everything") |
-| `filter_equipment(category, status)` | values → list | validated via `validate_equipment_filters` (at least one filter required) |
-| `update_equipment(id, changes: dict)` | id + partial dict → `Equipment` | load existing (or `NotFoundError`) → merge fields → validate merged record → asset code free for *this* item → `dataclasses.replace` → repository.update |
-| `deactivate_equipment(id)` | id → `Equipment` | missing ID → `NotFoundError`; already `RETIRED` → `ValidationError`; else sets status `RETIRED` (soft delete) |
+The Phase 02 guards keep the equipment status consistent with assignment
+history: `ASSIGNED` may only be set by `AssignmentService`, and may only
+be cleared by returning the item.
 
-Key design idea (documented in ALGORITHMS.md): **update validates the
-complete merged record**, exactly like creation. That keeps the rules in
-one function and makes cross-field rules work in updates too.
-`_get_existing_equipment` and `_raise_if_asset_code_taken` are private
-helpers that keep every public method short.
+---
 
-**Depends on:** `app.core.exceptions`, `app.models.equipment`,
-`app.repositories.equipment_repository`,
-`app.validators.equipment_validator`.
-**Why separate (and why no SQL):** business rules may need to look at the
-database (uniqueness check) and combine multiple calls — but they must
-never hand-write SQL.
+## app/services/assignment_service.py
+
+**Responsibility:** all assignment workflows and transaction boundaries.
+
+| Method | Business rules |
+|---|---|
+| `assign_equipment(data)` | Validate input; inside one transaction: employee exists, equipment exists and is locked, equipment is `IN_STOCK`, no open assignment exists; insert assignment; set equipment `ASSIGNED`; commit. Database duplicate violation is translated to a friendly `ValidationError`. |
+| `return_equipment(id, data)` | Inside one transaction: assignment exists and is locked; not already returned; validate return data; equipment exists, is locked and is really `ASSIGNED`; update return fields; set equipment `IN_STOCK`; commit. |
+| `get_assignment(id)` | Missing → `NotFoundError`. |
+| `list_active_assignments()` | All open assignments with names. |
+| `get_active_assignment_for_equipment(id)` | Verifies equipment exists; returns open assignment or `None`. |
+| `list_all_assignments()` | Full history. |
+| `get_equipment_history(id)` | Verifies equipment exists; returns its history. |
+| `get_employee_history(id)` | Verifies employee exists; returns their history. |
+| `list_employee_active_assignments(id)` | Verifies employee exists; returns currently held items. |
+| `list_overdue_assignments(today=None)` | Validates the report date; returns open assignments whose expected date has passed. |
+
+**Private helpers:** `_check_equipment_is_available`,
+`_get_existing_equipment`, `_get_existing_employee` keep the public methods
+short and the error messages consistent.
+
+**Transaction safety:** every multi-table operation uses
+`with self._database.transaction() as connection` and passes the same
+connection to every repository call. If the second write fails, the first
+is rolled back. `for_update=True` locks the relevant rows on PostgreSQL.
 
 ---
 
 ## app/main.py
 
-**Responsibility:** demonstration script ("what the UI layer will look
-like"): reads `load_config()`, ensures the data directory exists, calls
-`init_database`, opens **one** connection, wires the three repositories and
-the service, runs a sample workflow, closes the connection in `finally`.
+**Responsibility:** demonstration/composition root ("what the UI will look
+like"). It loads configuration, constructs `Database`, calls
+`initialize()` (which may migrate an old database), wires repositories and
+services, runs sample workflows, and calls `dispose()` in `finally`.
 
-Demonstrated steps: create department+employee if missing → create three
-equipment items if missing → list all → search "printer" → filter
-MONITOR → move LT-0001 to Room 205 → deactivate (RETIRED) the printer.
-Every step is skipped with a notice when already done, so the script is
-safe to run any number of times.
+Demonstrated steps:
 
-**Depends on:** all layers (it is the composition root).
-**Why separate:** running the app is not business logic; keeping it in
-`main.py` shows exactly which modules the GUI milestone will reuse.
+1. create/lookup department and employee;
+2. create/lookup three equipment items;
+3. list, search and filter equipment;
+4. update a location and retire the printer;
+5. assign the laptop (if not already assigned);
+6. list active assignments;
+7. return the demo assignment (only if the demo created it);
+8. show equipment history, employee history and overdue assignments.
+
+Every step is safe to repeat. Expected business errors (`AppError`) are
+printed; unexpected bugs still crash loudly.
 
 ---
 
 ## tests/
 
-| File | What it proves |
-|---|---|
-| `test_database.py` | Schema creation (5 tables), idempotent initialization, per-connection foreign keys, UNIQUE/CHECK/NOT NULL rules, FK rules and RESTRICT on all relations, the partial unique index, rollback of failed transactions. |
-| `test_equipment_repository.py` | add/get/get_by_asset_code/list ordering, update incl. unknown-ID and duplicate code errors, search behavior, filters. |
-| `test_equipment_service.py` | Every service method on happy paths and error paths; normalization; merge-validation; soft delete stays listed. |
-| `test_equipment_validator.py` | Pure validator rules: trimming, defaults, unknown fields, enum values, date format/impossible dates, warranty-before-purchase, price handling, filters. |
+All tests use an isolated temporary SQLite database. Counts are from the
+final local run (`python -m unittest discover -v`):
 
-Every test creates its own database inside a `TemporaryDirectory` and
-closes the connection in `tearDown` — the real `data/` database is never
-touched by tests.
+| File | Tests | What it proves |
+|---|---:|---|
+| `test_database.py` | 27 | Five tables, idempotent initialization, FK enforcement, UNIQUE/CHECK/NOT NULL, partial unique index, date-order constraint, rollback. |
+| `test_equipment_repository.py` | 18 | Equipment CRUD, ordering, duplicate/unknown-ID errors, search, filters. |
+| `test_equipment_service.py` | 26 | Service happy/error paths, merge validation, soft delete, Phase 02 status guards. |
+| `test_equipment_validator.py` | 20 | Pure equipment validation rules. |
+| `test_assignment_validator.py` | 26 | Assignment/return validation, date rules, status calculation. |
+| `test_assignment_repository.py` | 19 | Assignment CRUD, history joins, duplicate index, return updates, rollback. |
+| `test_assignment_service.py` | 30 | Assign/return workflows, availability, duplicate prevention, history, overdue, cross-service guards, rollback. |
+| `test_migrations.py` | 4 | Phase 01 database upgrade, data preservation, idempotence, indexes. |
+| `test_config.py` | 9 | Environment resolution, production guard, password masking, SQLite URL. |
+| `test_postgres_integration.py` | 2 | Real PostgreSQL assignment + two-thread concurrency (skipped unless `TEST_POSTGRES_URL` is set). |
+| **Total** | **181** | 179 executed + 2 skipped locally. |
+
+`tests/support.py` provides `DatabaseTestCase`, which creates a fresh
+temporary database per test and helper methods for department, employee
+and equipment rows.
 
 ---
 
 ## Cross-cutting patterns worth being able to explain
 
 1. **Two safety nets.** Validators explain errors to users; database
-   constraints are the second line of defense (e.g. a duplicate asset code
-   that never read a validator still cannot be stored).
-2. **Re-read after write.** `add`/`update` return the row *as stored* (with
-   generated id / timestamps) instead of guessing values.
-3. **Rollback discipline.** Failed statements are rolled back before a
-   project exception is raised, so the shared connection is never left in
-   a broken transaction state.
-4. **Parameters everywhere.** No user value is ever formatted into SQL.
+   constraints are the second line of defense.
+2. **Re-read after write.** `add`/`update` return the row *as stored*
+   (generated IDs/timestamps) instead of guessing values.
+3. **Transaction ownership.** Repositories never commit a caller's
+   transaction; services own multi-table atomicity.
+4. **Derived status.** `ACTIVE`/`OVERDUE`/`RETURNED` come from dates, so
+   there is no stored status to contradict.
+5. **Parameters everywhere.** SQLAlchemy binds all values; table and
+   column names are code constants.
+6. **Portable by construction.** The same expressions and constraints work
+   on SQLite and PostgreSQL; engine-specific session setup lives in one
+   place.

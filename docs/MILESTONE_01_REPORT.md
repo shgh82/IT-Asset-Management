@@ -1,5 +1,11 @@
 # Milestone 01 Report — Core Foundation and Asset Management
 
+> **Historical document.** This report describes Phase 01 only. Its
+> persistence details (raw `sqlite3`, `create_connection`,
+> `init_database`, 85 tests) were superseded by the Phase 02 SQLAlchemy
+> migration. See [PHASE_02_COMPLETION_REPORT.md](../PHASE_02_COMPLETION_REPORT.md)
+> for the current state.
+
 | Field | Value |
 |---|---|
 | **Project** | IT Asset & Maintenance Management System |

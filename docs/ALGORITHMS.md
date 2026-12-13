@@ -6,147 +6,210 @@ conditions. Simple pseudocode is used where it helps.
 
 Implemented topics (nothing speculative):
 
-1. Application start and database initialization
-2. Connection creation
-3. Equipment creation
-4. Equipment update
-5. Equipment deactivation (soft delete)
-6. Equipment search
-7. Equipment filtering
-8. The equipment validation algorithm
-9. History protection (why records are never hard-deleted)
+1. Application start, schema creation and migration
+2. Configuration resolution and production guard
+3. Connection and transaction management
+4. Equipment creation
+5. Equipment update
+6. Equipment deactivation (soft delete)
+7. Equipment search
+8. Equipment filtering
+9. Assignment creation (assign equipment)
+10. Equipment return
+11. Assignment status calculation
+12. Assignment history and overdue lists
+13. Assignment validation algorithms
+14. History protection (why records are never hard-deleted)
 
 ---
 
-## 1. Application start and database initialization
+## 1. Application start, schema creation and migration
 
-**Purpose:** guarantee that the database file exists with the correct
-schema before anything runs, without destroying existing data.
-**Input:** database path from `load_config()`.
-**Output:** initialized database file.
-**Implemented in:** `app/main.py::run_demo`, `app/core/database.py::init_database`.
+**Purpose:** make sure the database has the current schema before any
+service runs, without destroying existing data.
+**Input:** database URL from `load_config()`.
+**Output:** initialized database and a list of columns added by the
+migration (empty for a fresh/up-to-date database).
+**Implemented in:** `app/main.py::run_demo`,
+`app/core/database.py::Database.initialize`,
+`app/core/migrations.py::migrate_schema`.
 
 ```text
 procedure run_demo
     config ← load_config()
-    ensure parent folder of config.database_path exists
-    init_database(config.database_path)
-    connection ← create_connection(config.database_path)
-    build repositories and service on that connection
-    run demo workflow
-    finally: close connection
-end
-```
-
-```text
-procedure init_database(path)
-    connection ← create_connection(path)
+    database ← Database(config.database_url)
+    added ← database.initialize()
+    if added ≠ []: print "migrated columns ..."
     try:
-        connection.executescript(SCHEMA_SQL)   # all CREATE ... IF NOT EXISTS
-        connection.commit()
+        build repositories and services on database
+        run demo workflow
     finally:
-        connection.close()
+        database.dispose()
+end
+
+procedure initialize()
+    metadata.create_all(engine)       # idempotent: creates only missing tables
+    return migrate_schema(engine)
+end
+
+procedure migrate_schema(engine)
+    applied ← []
+    with one transaction/connection:
+        if "assignments" table does not exist: return applied
+        existing ← column names of assignments
+        for each Phase 02 column not in existing:
+            ALTER TABLE assignments ADD COLUMN ...
+            applied.append(column)
+        CREATE INDEX IF NOT EXISTS ... (employee, expected date)
+    return applied
 end
 ```
 
 **Important conditions**
 
-- `IF NOT EXISTS` means: first run creates everything, later runs change
-  nothing (idempotence was tested explicitly).
-- `executescript` + `commit` put the whole schema creation into one
-  transaction.
-- The parent folder must exist first, because SQLite cannot create a file
-  inside a missing folder.
+- `create_all` leaves existing tables untouched; it is not a destructive
+  rebuild.
+- The migration is additive and idempotent. A second `initialize()` adds
+  nothing.
+- Fresh databases already have all four columns from `create_all`, so the
+  migration list is empty.
+- The migration does not add the new CHECK constraints to an existing
+  SQLite table (SQLite limitation); validators and services still enforce
+  those rules.
 
-## 2. Connection creation
+## 2. Configuration resolution and production guard
 
-**Purpose:** every connection must behave identically and safely.
-**Implemented in:** `app/core/database.py::create_connection`.
+**Purpose:** choose the database from the environment and refuse unsafe
+production setups.
+**Implemented in:** `app/core/config.py::load_config`.
 
 ```text
-function create_connection(path)
-    connection ← sqlite3.connect(path)
-    connection.row_factory ← sqlite3.Row            # rows readable by name
-    connection.execute("PRAGMA foreign_keys = ON")  # FK OFF by default!
-    return connection
+function load_config()
+    load optional .env (real environment variables win)
+    environment ← APP_ENV or "development"; lowercase
+    if environment not in {development, testing, production}: error
+
+    url ← DATABASE_URL
+    if url is empty:
+        path ← IT_ASSET_MANAGEMENT_DB or data/it_asset_management.db
+        url ← "sqlite:///" + path
+
+    config ← AppConfig(url, environment)
+    if environment = production and url is SQLite:
+        raise ConfigurationError
+    return config
 end
 ```
 
-**Why this matters:** `PRAGMA foreign_keys` is a connection setting in
-SQLite. A raw `sqlite3.connect(...)` would return a connection that
-silently *ignores* foreign keys — verified during development (an external
-raw connection reports `0` while application connections report `1`).
+**Why the guard exists:** a production deployment that silently writes to
+a local SQLite file would have no shared data, no server backups and no
+concurrency control. Failing at startup is safer than running wrongly.
 
-## 3. Equipment creation
+## 3. Connection and transaction management
+
+**Purpose:** every connection/transaction behaves identically, and
+multi-table workflows are atomic.
+**Implemented in:** `app/core/database.py::Database`,
+`app/repositories/base.py::BaseRepository`.
+
+```text
+Database.connect():
+    open engine connection; close automatically
+
+Database.transaction():
+    engine.begin(): commit on normal exit, rollback on exception
+
+repository._read_connection(connection):
+    if caller supplied a connection: use it (caller closes)
+    else: open a short read connection
+
+repository._write_connection(connection):
+    if caller supplied a connection: use it (caller commits)
+    else: open a transaction (commit/rollback here)
+```
+
+**Engine-specific setup** happens on every new connection:
+
+- SQLite: `PRAGMA foreign_keys = ON` (foreign keys are off by default and
+  are a per-connection setting).
+- PostgreSQL: `SET TIME ZONE 'UTC'` (keeps `now()` consistent with the
+  naive-UTC timestamps produced by validators).
+
+**Concurrency:** `SELECT ... FOR UPDATE` locks a row on PostgreSQL. SQLite
+ignores the clause but serializes write transactions. The partial unique
+index remains the final duplicate protection on both engines.
+
+## 4. Equipment creation
 
 **Purpose:** register a new item with checked, normalized data.
-**Input:** `data` dict with equipment field values (may omit optional
-fields and `status`).
-**Output:** stored `Equipment` (with id + timestamps) or an exception.
-**Implemented in:** `app.services.EquipmentService.create_equipment`,
-`app.validators.equipment_validator.validate_equipment_data`,
-`app.repositories.EquipmentRepository.add`.
+**Input:** `data` dict (optional fields and status may be omitted).
+**Output:** stored `Equipment` or an exception.
+**Implemented in:** `EquipmentService.create_equipment`,
+`validate_equipment_data`, `EquipmentRepository.add`.
 
 ```text
 function create_equipment(data)
-    copy ← shallow copy of data                  # never mutate caller data
-    normalized ← validate_equipment_data(copy)   # see § 8
+    normalized ← validate_equipment_data(copy of data)
+    if normalized.status = "ASSIGNED":
+        raise ValidationError("use the assignment workflow")
     existing ← repository.get_by_asset_code(normalized.asset_code)
     if existing ≠ null:
-        raise ValidationError("Asset code '...' already exists.")
+        raise ValidationError("asset code already exists")
     return repository.add(Equipment(**normalized))
 end
 ```
 
 ```text
-procedure repository.add(equipment)             # one transaction
+procedure repository.add(equipment)          # own transaction
     try:
-        cursor ← INSERT INTO equipment (...) VALUES (?, ..., ?)
+        INSERT INTO equipment (...) VALUES (bound parameters)
     except IntegrityError:
-        rollback()
-        raise DatabaseError("... Rule broken: <sqlite message>")
-    commit()
-    return get(cursor.lastrowid)               # re-read: real id, timestamps
+        rollback; raise DatabaseError
+    return get(new_id)                       # re-read generated id/timestamps
 end
 ```
 
-**Validation / error conditions**
+**Validation/error conditions**
 
-- any rule of § 8 broken → `ValidationError` (nothing is stored)
-- duplicate asset code → `ValidationError` *before* the insert; the
-  database UNIQUE constraint is the second safety net cap
-- constraint violation at insert time → `DatabaseError`, rolled back
+- any equipment validation rule broken → `ValidationError`, nothing stored;
+- new item requested as `ASSIGNED` → `ValidationError` (only the
+  assignment workflow may create that state);
+- duplicate asset code → friendly `ValidationError` before the insert; the
+  UNIQUE constraint is the second safety net;
+- constraint violation at insert → `DatabaseError`, transaction rolled
+  back.
 
-## 4. Equipment update
+## 5. Equipment update
 
-**Purpose:** change selected fields of an existing item while ALL business
-rules keep applying to the final result.
-**Input:** `equipment_id`, `changes` dict (partial fields allowed).
-**Output:** updated, stored `Equipment`; or `NotFoundError` /
-`ValidationError`.
-**Implemented in:** `app.services.EquipmentService.update_equipment`.
+**Purpose:** change selected fields while all business rules still apply
+to the final result.
+**Input:** `equipment_id`, partial `changes` dict.
+**Output:** updated `Equipment`, or `NotFoundError` / `ValidationError`.
+**Implemented in:** `EquipmentService.update_equipment`.
 
-The clever part is the **merge-then-validate** step: existing values and
-changes are combined into one complete record, and that *result* is
-validated exactly like a creation would be. One rule set covers both
-operations, and cross-field rules (warranty vs. purchase date) work even
-when only one of the two fields is being changed.
+The key idea is **merge-then-validate**: existing values and changes are
+combined into one complete record, and that result is validated exactly
+like a creation.
 
 ```text
 function update_equipment(id, changes)
     existing ← repository.get(id)
     if existing = null: raise NotFoundError(id)
 
+    if changes contains status:
+        if existing.status = ASSIGNED and new status ≠ ASSIGNED:
+            raise ValidationError("return the equipment first")
+        if new status = ASSIGNED and existing.status ≠ ASSIGNED:
+            raise ValidationError("use the assignment workflow")
+
     current ← asdict(existing)
-    remove id, created_at, updated_at from current   # not user-editable
-    for (field, value) in changes:
-        current[field] = value                       # unknown field ≠ mistake here yet...
+    remove id, created_at, updated_at
+    for (field, value) in changes: current[field] = value
 
-    normalized ← validate_equipment_data(current)    # ...rejected here (§ 8)
-
+    normalized ← validate_equipment_data(current)
     other ← repository.get_by_asset_code(normalized.asset_code)
     if other ≠ null and other.id ≠ existing.id:
-        raise ValidationError("Asset code '...' already exists.")
+        raise ValidationError("asset code already exists")
 
     updated ← dataclasses.replace(existing, **normalized)
     return repository.update(updated)
@@ -154,192 +217,355 @@ end
 ```
 
 ```text
-procedure repository.update(equipment)
+procedure repository.update(equipment)        # own transaction
     try:
-        cursor ← UPDATE equipment SET ..., updated_at = datetime('now')
-                 WHERE id = ?
+        UPDATE equipment SET business columns..., updated_at = now()
+        WHERE id = ?
     except IntegrityError:
-        rollback(); raise DatabaseError(...)
-    if cursor.rowcount = 0:                  # id vanished meanwhile
-        rollback(); raise NotFoundError(id)
-    commit()
+        rollback; raise DatabaseError
+    if 0 rows affected:
+        rollback; raise NotFoundError(id)
     return get(equipment.id)
 end
 ```
 
-**Validation / error conditions**
+**Phase 02 status guard:** the equipment service refuses manual entry into
+`ASSIGNED` and refuses changing an assigned item to another status. The
+assignment service is the only writer of those transitions, so equipment
+status and assignment history cannot drift apart.
 
-- unknown id → `NotFoundError`
-- unknown field name in `changes` → `ValidationError` (the validator's
-  unknown-field check catches typos in merged records too)
-- merged record invalid (e.g. existing warranty plus new purchase date) →
-  `ValidationError`, and the repository was never called → nothing changed
-- new asset code already owned by another row → `ValidationError`; the
-  UNIQUE constraint blocks the sneaking case in `repository.update` with
-  `DatabaseError`
+## 6. Equipment deactivation (soft delete)
 
-## 5. Equipment deactivation (soft delete)
-
-**Purpose:** remove an item from the active inventory WITHOUT destroying
-record or history.
+**Purpose:** remove an item from active inventory without destroying
+history.
 **Input:** `equipment_id`.
-**Output:** `Equipment` with `status = 'RETIRED'`.
-**Implemented in:** `app.services.EquipmentService.deactivate_equipment`.
+**Output:** `Equipment` with status `RETIRED`.
+**Implemented in:** `EquipmentService.deactivate_equipment`.
 
 ```text
 function deactivate_equipment(id)
     existing ← repository.get(id)
     if existing = null: raise NotFoundError(id)
-    if existing.status = "RETIRED": raise ValidationError("already retired")
-    updated ← replace(existing, status = "RETIRED")
-    return repository.update(updated)
+    if existing.status = RETIRED: raise ValidationError("already retired")
+    if existing.status = ASSIGNED:
+        raise ValidationError("return it through the assignment workflow first")
+    return repository.update(replace(existing, status = RETIRED))
 end
 ```
 
 **Why deactivation instead of DELETE:**
 
-- assignment and maintenance history keeps pointing at a real row;
-- the foreign keys (`ON DELETE RESTRICT`) would block a hard delete as
-  soon as any history row exists (tested);
-- a "RETIRED" state keeps the asset inventory audit-ready; future
-  milestones must refuse to *assign* RETIRED devices.
+- assignment/maintenance history keeps pointing at a real row;
+- `ON DELETE RESTRICT` would block a hard delete anyway;
+- a retired state keeps the inventory audit-ready;
+- the assignment service refuses retired equipment.
 
-## 6. Equipment search
+## 7. Equipment search
 
 **Purpose:** find items by free text without knowing which field holds it.
 **Input:** non-empty search term.
 **Output:** matching items sorted by asset code.
-**Implemented in:** `app.services.EquipmentService.search_equipment`,
-`app.repositories.EquipmentRepository.search_by_text`.
+**Implemented in:** `EquipmentService.search_equipment`,
+`EquipmentRepository.search_by_text`.
 
 ```text
 function search_equipment(term)
-    text ← term.trim()
-    if text = "": raise ValidationError            # blank search = user error
+    text ← trim(term)
+    if text = "": raise ValidationError
     return repository.search_by_text(text)
 end
 
 function repository.search_by_text(term)
-    pattern ← "%" + term + "%"                     # partial match
+    pattern ← "%" + term + "%"
     SELECT ... FROM equipment
-    WHERE asset_code LIKE ? OR name LIKE ? OR category LIKE ?
-       OR brand LIKE ? OR model LIKE ? OR serial_number LIKE ?
-    parameters ← (pattern, pattern, ..., pattern)
+    WHERE asset_code ILIKE ? OR name ILIKE ? OR category ILIKE ?
+       OR brand ILIKE ? OR model ILIKE ? OR serial_number ILIKE ?
     ORDER BY asset_code
 end
 ```
 
-**Properties / conditions**
+**Properties/conditions**
 
-- the term is bound as a parameter (SQL injection impossible via term);
-- SQLite `LIKE` is case-insensitive for plain text → searching "thinkpad"
-  finds "ThinkPad T14";
-- no match → empty list (not an error);
+- the term is a bound parameter; SQL injection is not possible through it;
+- `ILIKE` provides case-insensitive matching on SQLite and PostgreSQL;
+- no match returns an empty list (not an error);
 - `%`/`_` inside the term act as SQL wildcards (documented limitation);
-- category is searched as text, so "printer" finds category `PRINTER`.
+- category is searched as text, so `printer` finds category `PRINTER`.
 
-## 7. Equipment filtering
+## 8. Equipment filtering
 
 **Purpose:** list a precise subset by exact category and/or status.
-**Input:** `category` and/or `status` (raw strings); at least one required.
+**Input:** `category` and/or `status`; at least one required.
 **Output:** matching items sorted by asset code.
-**Implemented in:** `app.services.EquipmentService.filter_equipment`,
-`app.validators.equipment_validator.validate_equipment_filters`,
-`app.repositories.EquipmentRepository.filter_by`.
+**Implemented in:** `EquipmentService.filter_equipment`,
+`validate_equipment_filters`, `EquipmentRepository.filter_by`.
 
 ```text
 function filter_equipment(category, status)
     validated ← validate_equipment_filters(category, status)
-        # both empty            → ValidationError
-        # unknown category/status → ValidationError (same enums as data)
+        # both empty             → ValidationError
+        # unknown category/status → ValidationError
     return repository.filter_by(**validated)
 end
 
 function repository.filter_by(category, status)
-    conditions ← [], parameters ← []
-    if category ≠ null: add "category = ?" to conditions; parameters += category
-    if status   ≠ null: add "status = ?"   to conditions; parameters += status
-    sql ← SELECT ... + (" WHERE " + join(conditions, " AND "))  + " ORDER BY asset_code"
-    return rows converted to Equipment
+    conditions ← []
+    if category ≠ null: conditions += (category = :category)
+    if status   ≠ null: conditions += (status = :status)
+    SELECT ... WHERE <conditions joined by AND> ORDER BY asset_code
 end
 ```
 
-**Reasoning:** only fixed SQL fragments are combined with AND; the values
-travel as parameters. Filtering by a valid value with no rows (e.g.
-`status="RETIRED"` on an empty database) correctly returns an empty list.
-The repository itself is permissive when both filters are `None` (returns
-everything) — the service layer forbids that case, keeping "list all"
-(`list_equipment`) a distinct, explicit operation.
+Only SQLAlchemy expressions and bound values are combined; no SQL text is
+built from user input. The repository returns everything when both are
+`None`, but the service forbids that case so `list_equipment()` remains the
+explicit "everything" operation.
 
-## 8. The equipment validation algorithm
+## 9. Assignment creation (assign equipment)
 
-**Purpose:** one source of truth whether equipment data is acceptable; it
-also normalizes the data.
-**Input:** complete record dict (after merge for updates).
-**Output:** normalized dict (trimmed strings, `None` for empty optionals,
-`float` price, default status) — or `ValidationError`.
-**Implemented in:** `app.validators.equipment_validator.validate_equipment_data`.
+**Purpose:** give one available item to one existing employee and update
+both tables atomically.
+**Input:** dict with `equipment_id`, `employee_id`,
+`condition_at_delivery`; optional `assigned_at`, `expected_return_date`,
+`notes`.
+**Output:** stored `Assignment`.
+**Implemented in:** `AssignmentService.assign_equipment`,
+`validate_new_assignment`, `AssignmentRepository.add`.
 
 ```text
-function validate_equipment_data(data)
-    if data is not dict: raise ValidationError
+function assign_equipment(data)
+    normalized ← validate_new_assignment(data)
 
-    # step 1 — known fields only
-    unknown ← data.keys − EQUIPMENT_FIELDS
-    if unknown ≠ ∅: raise ValidationError("Unknown field(s): ...")
+    with one transaction as connection:
+        employee ← employee_repository.get(normalized.employee_id, connection)
+        if employee = null: raise NotFoundError
 
-    # step 2 — required text fields
-    asset_code ← trim(data.asset_code);   if empty → error
-    name       ← trim(data.name);         if empty → error
+        equipment ← equipment_repository.get(
+            normalized.equipment_id, connection, for_update = true)
+        if equipment = null: raise NotFoundError
 
-    # step 3 — optional text fields (empty → None)
-    brand, model, serial_number, location ← trim-or-None
+        check availability:
+            RETIRED   → ValidationError
+            IN_REPAIR → ValidationError
+            ASSIGNED  → ValidationError
+            anything ≠ IN_STOCK → ValidationError
 
-    # step 4 — fixed value sets
-    category ← EquipmentCategory(data.category)?     # unknown → error
-    status   ← data.status or DEFAULT_STATUS
-    status   ← EquipmentStatus(status)?              # unknown → error
+        active ← assignment_repository.get_active_for_equipment(
+            equipment.id, connection)
+        if active ≠ null: raise ValidationError("already assigned")
 
-    # step 5 — dates
-    purchase_date  ← data.purchase_date;  strptime(YYYY-MM-DD) or error
-    warranty_expiry ← data.warranty_expiry or None; strptime or error
-    if warranty_expiry < purchase_date: error        # cross-field rule
+        try:
+            saved ← assignment_repository.add(new Assignment(...), connection)
+        except DatabaseError:                 # partial unique index
+            raise ValidationError("already assigned")
 
-    # step 6 — price
-    purchase_price ← to float?                       # rejects "cheap", NaN handled by < 0 rule
-    if purchase_price < 0: error
+        equipment_repository.update(
+            replace(equipment, status = "ASSIGNED"), connection)
 
-    return normalized dict with all 11 fields
+        return saved                            # transaction commits here
 end
 ```
 
-**Details a student should be able to name**
+**Business rules and why**
 
-- Date parsing uses the central `DATE_FORMAT` constant; `2024-13-40`
-  fails parsing (impossible month/day).
-- Prices accept `1200`, `1200.5`, `"940.00"`; strings from the future form
-  are explicitly supported; `True` (a hidden integer!) is rejected by an
-  explicit bool check.
-- Filtering-criteria validation is a smaller function
-  (`validate_equipment_filters`) reusing the same enums.
+- Employee and equipment existence is checked before writing.
+- Only `IN_STOCK` is assignable; retired/in-repair items are rejected.
+- An open assignment check gives a friendly message; the partial unique
+  index catches the concurrent case.
+- Both writes use one connection. If the equipment update fails, the
+  assignment insert is rolled back. There is no "assigned item without an
+  assignment record" and no "assignment record for an item still in
+  stock".
+- `for_update=True` serializes two concurrent assigns on PostgreSQL.
 
-## 9. History protection
+## 10. Equipment return
+
+**Purpose:** record the return and make the item available again, atomically.
+**Input:** assignment ID and dict with `condition_at_return`; optional
+`returned_at`, `return_notes`.
+**Output:** updated `Assignment` with return fields.
+**Implemented in:** `AssignmentService.return_equipment`,
+`validate_return_data`, `AssignmentRepository.update_return`.
+
+```text
+function return_equipment(assignment_id, data)
+    id ← validate_assignment_id(assignment_id)
+
+    with one transaction as connection:
+        assignment ← assignment_repository.get(id, connection, for_update=true)
+        if assignment = null: raise NotFoundError
+        if assignment.returned_at ≠ null:
+            raise ValidationError("already returned")
+
+        normalized ← validate_return_data(assignment, data)
+
+        equipment ← equipment_repository.get(
+            assignment.equipment_id, connection, for_update=true)
+        if equipment = null: raise NotFoundError
+        if equipment.status ≠ "ASSIGNED":
+            raise ValidationError("equipment is not in assigned state")
+
+        saved ← assignment_repository.update_return(
+            replace(assignment,
+                    returned_at = normalized.returned_at,
+                    condition_at_return = normalized.condition_at_return,
+                    return_notes = normalized.return_notes),
+            connection)
+
+        equipment_repository.update(
+            replace(equipment, status = "IN_STOCK"), connection)
+
+        return saved
+end
+```
+
+**Important conditions**
+
+- Returning twice is impossible; the second request sees `returned_at`.
+- Return cannot be before `assigned_at` (validator + database CHECK).
+- Return condition must be one of the five condition values.
+- Only return columns are written. Delivery condition, delivery notes,
+  employee, equipment and assigned date remain unchanged as history.
+- The equipment must really be `ASSIGNED`; if someone changed it manually,
+  the service reports the inconsistency instead of hiding it.
+- If the equipment update fails, the return update rolls back.
+
+## 11. Assignment status calculation
+
+**Purpose:** derive `ACTIVE`/`OVERDUE`/`RETURNED` without storing a status
+that could contradict the dates.
+**Implemented in:** `Assignment.get_status(today=None)`.
+
+```text
+function get_status(today = current local date)
+    if returned_at ≠ null: return "RETURNED"
+    if expected_return_date ≠ null:
+        if expected_return_date < today: return "OVERDUE"
+    return "ACTIVE"
+end
+```
+
+**Boundary rule:** an item expected back *today* is still `ACTIVE`; it
+becomes `OVERDUE` the day after the expected date. A returned item is
+never overdue, even if it came back late.
+
+`AssignmentDetails.status` calls `get_status()` for display. The overdue
+query uses the same `expected_return_date < today` comparison, so the list
+and the displayed status agree.
+
+## 12. Assignment history and overdue lists
+
+**Purpose:** answer "who used this item?", "what does this employee hold?",
+and "what is late?".
+**Implemented in:** `AssignmentService` read methods,
+`AssignmentRepository` list methods.
+
+```text
+equipment history(id):
+    verify equipment exists (else NotFoundError)
+    SELECT assignment JOIN equipment JOIN employee
+    WHERE equipment_id = id
+    ORDER BY assigned_at DESC, id DESC
+
+employee history(id):
+    verify employee exists (else NotFoundError)
+    same JOIN, WHERE employee_id = id, newest first
+
+active assignments:
+    SELECT ... WHERE returned_at IS NULL ORDER BY assigned_at
+
+employee's current equipment:
+    WHERE employee_id = id AND returned_at IS NULL
+
+overdue(today):
+    WHERE returned_at IS NULL
+      AND expected_return_date IS NOT NULL
+      AND expected_return_date < today
+    ORDER BY expected_return_date, id
+```
+
+History order is newest first; active lists are oldest first (the item
+held longest appears first). The JOIN adds asset code, equipment name,
+employee code and employee name so the future UI needs no extra lookups.
+
+## 13. Assignment validation algorithms
+
+### 13.1 New assignment
+
+**Input:** dict. **Output:** normalized dict. **Implemented in:**
+`validate_new_assignment`.
+
+```text
+function validate_new_assignment(data)
+    if data is not dict: raise ValidationError
+
+    if "status" in data:
+        raise ValidationError("status is calculated, not input")
+    reject unknown fields not in {equipment_id, employee_id, assigned_at,
+        expected_return_date, condition_at_delivery, notes}
+
+    equipment_id ← positive integer (required; bool/0/negative/text reject)
+    employee_id  ← positive integer (required)
+    condition    ← required member of {NEW, GOOD, FAIR, POOR, DAMAGED}
+
+    assigned_at ← parse optional datetime, default current UTC;
+                  timezone-aware input converted to UTC;
+                  stored as YYYY-MM-DD HH:MM:SS
+
+    expected_return_date ← parse optional YYYY-MM-DD
+    if expected date < date part of assigned_at: error
+
+    notes ← trimmed optional text (blank → null)
+    return normalized dict
+end
+```
+
+### 13.2 Return
+
+**Input:** existing `Assignment` + dict. **Output:** normalized dict.
+**Implemented in:** `validate_return_data`.
+
+```text
+function validate_return_data(assignment, data)
+    reject status marker and unknown fields (only returned_at,
+        condition_at_return, return_notes are allowed)
+
+    condition ← required valid condition
+    returned_at ← optional datetime, default current UTC,
+                  timezone-aware → UTC
+
+    if date(returned_at) < date(assignment.assigned_at): error
+    return normalized dict
+end
+```
+
+### 13.3 Report date
+
+`validate_report_date` accepts `None` (today), a `date`, a `datetime`, or a
+`YYYY-MM-DD` string; anything else raises `ValidationError`. This keeps
+overdue tests deterministic without patching the clock.
+
+## 14. History protection
 
 **Purpose:** existing records with history must never be silently
 destroyed.
 **Implemented by:** schema foreign keys + missing deletion APIs.
 
 ```text
-rule 1: equipment.id is referenced by assignments.equipment_id and
-        maintenance_requests.equipment_id with ON DELETE RESTRICT
-rule 2: employees are referenced by assignments.employee_id with RESTRICT
-rule 3: departments are referenced by employees.department_id with RESTRICT
-rule 4: the repositories expose NO delete method for equipment/employees;
+rule 1: assignments.equipment_id → equipment(id) ON DELETE RESTRICT
+rule 2: assignments.employee_id  → employees(id) ON DELETE RESTRICT
+rule 3: maintenance_requests.equipment_id → equipment(id) ON DELETE RESTRICT
+rule 4: employees.department_id → departments(id) ON DELETE RESTRICT
+rule 5: repositories expose NO delete method for equipment or employees;
         only departments can be deleted (RESTRICT raises DatabaseError
         while employees exist)
-rule 5: leaving the inventory happens via status 'RETIRED' (service only)
+rule 6: leaving inventory happens via status RETIRED (service only)
+rule 7: assignment rows are only updated in their return columns; original
+        assignment facts are never overwritten by this phase
 ```
 
 Consequence: any attempted hard delete of a referenced row raises
-`IntegrityError` → repository translates it to `DatabaseError` → the data
-is untouched. All five rules have automated tests in `tests/test_database.py`.
+`IntegrityError`, the repository translates it to `DatabaseError`, and the
+data is untouched. These rules have automated tests in
+`tests/test_database.py`, `tests/test_assignment_repository.py` and
+`tests/test_assignment_service.py`.

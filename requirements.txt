@@ -1,4 +1,9 @@
-# Milestone 01 requires no third-party packages.
-# Everything is built with the Python (3.11+) standard library:
-#   sqlite3, dataclasses, enum, datetime, unittest, tempfile, pathlib.
-# Install the requirements file only if future milestones add dependencies.
+# Phase 02 runtime dependencies.
+#
+# SQLAlchemy Core gives one portable SQL layer for SQLite (development and
+# tests) and PostgreSQL (production).
+SQLAlchemy>=2.0,<3.0
+
+# PostgreSQL driver used by SQLAlchemy for production deployments.
+# The [binary] extra installs a pre-built wheel on Windows/macOS/Linux.
+psycopg[binary]>=3.1,<4.0

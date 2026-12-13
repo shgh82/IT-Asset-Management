@@ -7,9 +7,20 @@ __pycache__/
 .venv/
 venv/
 
+# Local environment / secrets (the documented template stays versioned)
+.env
+.env.*
+!.env.example
+
 # The real application database (data/.gitkeep stays versioned)
 data/*.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm
 data/*.sqlite
+
+# Test / tooling output
+.pytest_cache/
+.coverage
+htmlcov/
+*.log

@@ -1,42 +1,24 @@
 """
 Database access for the ``employees`` table.
 
-Milestone 01 only needs the foundation operations create/read/list.
-There is intentionally NO delete method: employee records stay in the
-database so that assignment and maintenance history keeps making sense.
+The employee module is intentionally small in this phase: assignments
+only need to verify that an employee exists. There is NO delete method,
+because assignment history must keep making sense (the foreign keys also
+use ON DELETE RESTRICT).
 """
 
-import sqlite3
-from typing import Optional
+from typing import Mapping, Optional
 
+from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
+
+from app.core.database import employees
 from app.core.exceptions import DatabaseError
 from app.models.employee import Employee
-
-_SQL_INSERT_EMPLOYEE = """
-    INSERT INTO employees (employee_code, full_name, department_id, phone)
-    VALUES (?, ?, ?, ?)
-"""
-
-_SQL_SELECT_BY_ID = """
-    SELECT id, employee_code, full_name, department_id, phone
-    FROM employees
-    WHERE id = ?
-"""
-
-_SQL_SELECT_BY_CODE = """
-    SELECT id, employee_code, full_name, department_id, phone
-    FROM employees
-    WHERE employee_code = ?
-"""
-
-_SQL_SELECT_ALL = """
-    SELECT id, employee_code, full_name, department_id, phone
-    FROM employees
-    ORDER BY employee_code
-"""
+from app.repositories.base import BaseRepository
 
 
-def _row_to_employee(row: sqlite3.Row) -> Employee:
+def _row_to_employee(row: Mapping) -> Employee:
     """Turn one database row into an ``Employee`` domain object."""
     return Employee(
         id=row["id"],
@@ -47,58 +29,65 @@ def _row_to_employee(row: sqlite3.Row) -> Employee:
     )
 
 
-class EmployeeRepository:
-    """Reads and writes employee rows in SQLite."""
+class EmployeeRepository(BaseRepository):
+    """Reads and writes employee rows in SQLite or PostgreSQL."""
 
-    def __init__(self, connection: sqlite3.Connection):
-        """Store the open connection this repository should use."""
-        self._connection = connection
-
-    def add(self, employee: Employee) -> Employee:
+    def add(self, employee: Employee, connection=None) -> Employee:
         """Insert one employee row and return the stored record.
 
         Raises ``DatabaseError`` when the employee code is already used or
-        when the department does not exist (foreign key).
+        when the department does not exist (foreign key). Passing
+        ``connection`` lets a caller group this insert with other writes
+        in one transaction.
         """
-        try:
-            cursor = self._connection.execute(
-                _SQL_INSERT_EMPLOYEE,
-                (
-                    employee.employee_code,
-                    employee.full_name,
-                    employee.department_id,
-                    employee.phone,
-                ),
-            )
-        except sqlite3.IntegrityError as error:
-            self._connection.rollback()
-            raise DatabaseError(
-                f"Employee could not be stored. Rule broken: {error}"
-            ) from error
+        with self._write_connection(connection) as connection:
+            try:
+                result = connection.execute(
+                    insert(employees).values(
+                        employee_code=employee.employee_code,
+                        full_name=employee.full_name,
+                        department_id=employee.department_id,
+                        phone=employee.phone,
+                    )
+                )
+            except IntegrityError as error:
+                raise DatabaseError(
+                    f"Employee could not be stored. Rule broken: {error}"
+                ) from error
 
-        new_id = cursor.lastrowid
-        self._connection.commit()
-        return self.get(new_id)
+            new_id = result.inserted_primary_key[0]
+            return self.get(new_id, connection=connection)
 
-    def get(self, employee_id: int) -> Optional[Employee]:
+    def get(self, employee_id: int, connection=None) -> Optional[Employee]:
         """Return the employee with this ID, or ``None``."""
-        row = self._connection.execute(
-            _SQL_SELECT_BY_ID, (employee_id,)
-        ).fetchone()
+        with self._read_connection(connection) as active_connection:
+            row = active_connection.execute(
+                select(employees).where(employees.c.id == employee_id)
+            ).mappings().first()
+
         if row is None:
             return None
         return _row_to_employee(row)
 
-    def get_by_code(self, employee_code: str) -> Optional[Employee]:
+    def get_by_code(
+        self, employee_code: str, connection=None
+    ) -> Optional[Employee]:
         """Return the employee with this employee code, or ``None``."""
-        row = self._connection.execute(
-            _SQL_SELECT_BY_CODE, (employee_code,)
-        ).fetchone()
+        with self._read_connection(connection) as active_connection:
+            row = active_connection.execute(
+                select(employees).where(
+                    employees.c.employee_code == employee_code
+                )
+            ).mappings().first()
+
         if row is None:
             return None
         return _row_to_employee(row)
 
-    def list_all(self) -> list[Employee]:
+    def list_all(self, connection=None) -> list[Employee]:
         """Return every employee, sorted by employee code."""
-        rows = self._connection.execute(_SQL_SELECT_ALL).fetchall()
+        with self._read_connection(connection) as active_connection:
+            rows = active_connection.execute(
+                select(employees).order_by(employees.c.employee_code)
+            ).mappings().all()
         return [_row_to_employee(row) for row in rows]

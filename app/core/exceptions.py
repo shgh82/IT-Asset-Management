@@ -6,8 +6,9 @@ family. Each layer adds meaning:
 
 - **Services** raise ``ValidationError`` when user input breaks a rule.
 - **Services** raise ``NotFoundError`` when a requested record does not exist.
-- **Repositories** raise ``DatabaseError`` when SQLite itself rejects
-  an operation (for example, a UNIQUE or CHECK constraint was violated).
+- **Repositories** raise ``DatabaseError`` when the database itself
+  rejects an operation (for example, a UNIQUE or CHECK constraint was
+  violated). The message is database-independent.
 
 The base class ``AppError`` lets callers catch every expected application
 error with a single ``except`` clause (this is useful for the future user
@@ -24,6 +25,13 @@ class AppError(Exception):
     """
 
 
+class ConfigurationError(AppError):
+    """Raised when the application is configured in an unsafe way.
+
+    Example: production mode without a PostgreSQL ``DATABASE_URL``.
+    """
+
+
 class ValidationError(AppError):
     """Raised when input data breaks a business rule.
 
@@ -37,9 +45,10 @@ class NotFoundError(AppError):
 
 
 class DatabaseError(AppError):
-    """Raised when SQLite rejects a write operation.
+    """Raised when the database rejects a write operation.
 
-    The repository translates the raw ``sqlite3.IntegrityError`` into this
-    clearer, project-level exception so services and the future UI do not
-    have to know SQLite internals.
+    The repository translates SQLAlchemy's raw ``IntegrityError`` into
+    this clearer, project-level exception so services and the future UI
+    do not have to know database internals. The same class is used for
+    SQLite and PostgreSQL.
     """

@@ -44,6 +44,15 @@ class EquipmentService:
         """
         normalized = validate_equipment_data(dict(data))
 
+        # ASSIGNED is a workflow-managed state: it may only be created by
+        # AssignmentService together with an assignment record. Allowing
+        # it here would produce equipment that has no assignment history.
+        if normalized["status"] == EquipmentStatus.ASSIGNED.value:
+            raise ValidationError(
+                "New equipment cannot start as ASSIGNED. Use the assignment "
+                "workflow to assign it to an employee."
+            )
+
         existing = self._repository.get_by_asset_code(
             normalized["asset_code"]
         )
@@ -99,6 +108,25 @@ class EquipmentService:
         """
         existing = self._get_existing_equipment(equipment_id)
 
+        requested_status = (changes or {}).get("status")
+        if requested_status is not None:
+            if (
+                existing.status == EquipmentStatus.ASSIGNED.value
+                and requested_status != EquipmentStatus.ASSIGNED.value
+            ):
+                raise ValidationError(
+                    "The status of an assigned item is managed by the "
+                    "assignment workflow. Return the equipment first."
+                )
+            if (
+                requested_status == EquipmentStatus.ASSIGNED.value
+                and existing.status != EquipmentStatus.ASSIGNED.value
+            ):
+                raise ValidationError(
+                    "Use the assignment workflow to mark equipment as "
+                    "ASSIGNED."
+                )
+
         current = asdict(existing)
         # Drop the database-managed columns: they are not part of the
         # data a user may change.
@@ -129,6 +157,11 @@ class EquipmentService:
         if existing.status == EquipmentStatus.RETIRED.value:
             raise ValidationError(
                 f"Equipment '{existing.asset_code}' is already retired."
+            )
+        if existing.status == EquipmentStatus.ASSIGNED.value:
+            raise ValidationError(
+                f"Equipment '{existing.asset_code}' is currently assigned. "
+                f"Return it through the assignment workflow before retiring it."
             )
         updated_model = replace(
             existing, status=EquipmentStatus.RETIRED.value

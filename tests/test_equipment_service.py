@@ -6,15 +6,13 @@ so the complete create → read → update → deactivate path is exercised
 together with the validation rules.
 """
 
-import tempfile
 import unittest
-from pathlib import Path
 
-from app.core.database import create_connection, init_database
 from app.core.exceptions import NotFoundError, ValidationError
 from app.models.equipment import EquipmentCategory, EquipmentStatus
 from app.repositories.equipment_repository import EquipmentRepository
 from app.services.equipment_service import EquipmentService
+from tests.support import DatabaseTestCase
 
 
 def equipment_data(**overrides) -> dict:
@@ -31,20 +29,13 @@ def equipment_data(**overrides) -> dict:
     return data
 
 
-class ServiceTestCase(unittest.TestCase):
+class ServiceTestCase(DatabaseTestCase):
     """Shared setup: service on a fresh temporary database."""
 
     def setUp(self):
-        self._temp_dir = tempfile.TemporaryDirectory()
-        self.database_path = Path(self._temp_dir.name) / "test_service.db"
-        init_database(self.database_path)
-        self.connection = create_connection(self.database_path)
-        self.repository = EquipmentRepository(self.connection)
+        super().setUp()
+        self.repository = EquipmentRepository(self.database)
         self.service = EquipmentService(self.repository)
-
-    def tearDown(self):
-        self.connection.close()
-        self._temp_dir.cleanup()
 
 
 class CreateEquipmentTests(ServiceTestCase):
@@ -210,6 +201,58 @@ class UpdateEquipmentTests(ServiceTestCase):
         saved = self.service.create_equipment(equipment_data())
         with self.assertRaises(ValidationError):
             self.service.update_equipment(saved.id, {"colour": "blue"})
+
+
+class WorkflowStatusGuardTests(ServiceTestCase):
+    """Phase 02 guards: ASSIGNED is owned by the assignment workflow."""
+
+    def test_creating_equipment_as_assigned_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            self.service.create_equipment(
+                equipment_data(status=EquipmentStatus.ASSIGNED.value)
+            )
+        self.assertEqual(self.service.list_equipment(), [])
+
+    def test_update_cannot_mark_equipment_as_assigned(self):
+        saved = self.service.create_equipment(equipment_data())
+        with self.assertRaises(ValidationError):
+            self.service.update_equipment(
+                saved.id, {"status": EquipmentStatus.ASSIGNED.value}
+            )
+        self.assertEqual(
+            self.service.get_equipment(saved.id).status,
+            EquipmentStatus.IN_STOCK.value,
+        )
+
+    def test_assigned_equipment_cannot_be_retired(self):
+        from dataclasses import replace
+
+        saved = self.service.create_equipment(equipment_data())
+        assigned = replace(
+            saved, status=EquipmentStatus.ASSIGNED.value
+        )
+        self.repository.update(assigned)
+
+        with self.assertRaises(ValidationError):
+            self.service.deactivate_equipment(saved.id)
+        self.assertEqual(
+            self.service.get_equipment(saved.id).status,
+            EquipmentStatus.ASSIGNED.value,
+        )
+
+    def test_assigned_equipment_status_cannot_be_changed_manually(self):
+        from dataclasses import replace
+
+        saved = self.service.create_equipment(equipment_data())
+        assigned = replace(
+            saved, status=EquipmentStatus.ASSIGNED.value
+        )
+        self.repository.update(assigned)
+
+        with self.assertRaises(ValidationError):
+            self.service.update_equipment(
+                saved.id, {"status": EquipmentStatus.IN_STOCK.value}
+            )
 
 
 class DeactivationTests(ServiceTestCase):

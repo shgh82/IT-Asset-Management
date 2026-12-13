@@ -1,25 +1,31 @@
 """
 Command-line demonstration of the application core.
 
-Milestone 01 has no graphical user interface yet. This script shows that
-the whole stack works together:
+Phase 02 has no graphical user interface yet. This script shows that the
+whole stack works together:
 
-    config → database initialization → repositories → service → output
+    config → database initialization → repositories → services → output
 
 It is safe to run the demo any number of times: sample data is only
-created when it is not already there. This script is a demonstration, not
-part of the business logic — the real workflows live in the layers below
-app.core, app.repositories and app.services.
+created when it is not already there, and the demo assignment is returned
+immediately so the laptop stays available. This script is a
+demonstration, not part of the business logic — the real workflows live in
+the layers below.
 """
 
+from datetime import date, timedelta
+
 from app.core.config import load_config
-from app.core.database import create_connection, init_database
+from app.core.database import Database
+from app.core.exceptions import AppError
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.equipment import EquipmentStatus
+from app.repositories.assignment_repository import AssignmentRepository
 from app.repositories.department_repository import DepartmentRepository
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.equipment_repository import EquipmentRepository
+from app.services.assignment_service import AssignmentService
 from app.services.equipment_service import EquipmentService
 
 #: Sample equipment used by the demo; created only when still absent.
@@ -60,29 +66,50 @@ DEMO_EQUIPMENT = [
     },
 ]
 
-
-def ensure_data_directory(database_path):
-    """Make sure the folder for the database file exists."""
-    database_path.parent.mkdir(parents=True, exist_ok=True)
+#: Mark the demo assignment so the demo never returns somebody else's
+#: real assignment.
+DEMO_ASSIGNMENT_NOTE = "Demo assignment created by app.main"
 
 
 def run_demo():
-    """Initialize the database and walk through the equipment workflows."""
+    """Initialize the database and walk through the Phase 02 workflows."""
     config = load_config()
-    ensure_data_directory(config.database_path)
-    init_database(config.database_path)
-    connection = create_connection(config.database_path)
-    try:
-        department_repository = DepartmentRepository(connection)
-        employee_repository = EmployeeRepository(connection)
-        equipment_repository = EquipmentRepository(connection)
-        service = EquipmentService(equipment_repository)
+    database = Database(config.database_url)
+    added_columns = database.initialize()
 
-        _demo_master_data(department_repository, employee_repository)
-        _demo_equipment_workflow(service)
-        _print_heading(f"Database file: {config.database_path}")
+    if added_columns:
+        print(
+            "Database migrated; added assignment columns: "
+            + ", ".join(added_columns)
+        )
+
+    try:
+        department_repository = DepartmentRepository(database)
+        employee_repository = EmployeeRepository(database)
+        equipment_repository = EquipmentRepository(database)
+        assignment_repository = AssignmentRepository(database)
+
+        equipment_service = EquipmentService(equipment_repository)
+        assignment_service = AssignmentService(
+            database,
+            assignment_repository,
+            equipment_repository,
+            employee_repository,
+        )
+
+        department, employee = _demo_master_data(
+            department_repository, employee_repository
+        )
+        _demo_equipment_workflow(equipment_service)
+        _demo_assignment_workflow(
+            assignment_service, equipment_service, employee
+        )
+        _print_heading(
+            f"Environment: {config.environment} | "
+            f"database engine: {database.dialect_name}"
+        )
     finally:
-        connection.close()
+        database.dispose()
 
 
 def _demo_master_data(department_repository, employee_repository):
@@ -112,6 +139,8 @@ def _demo_master_data(department_repository, employee_repository):
     else:
         print(f"  employee already present: #{employee.id} {employee.employee_code}")
 
+    return department, employee
+
 
 def _demo_equipment_workflow(service: EquipmentService):
     """Create, list, search, filter, update and deactivate equipment."""
@@ -119,8 +148,6 @@ def _demo_equipment_workflow(service: EquipmentService):
 
     for item_data in DEMO_EQUIPMENT:
         existing = None
-        # The service does not 'silently' create records twice: the demo
-        # checks first whether the asset code is already used.
         for item in service.list_equipment():
             if item.asset_code == item_data["asset_code"]:
                 existing = item
@@ -166,6 +193,109 @@ def _demo_equipment_workflow(service: EquipmentService):
             break
 
 
+def _demo_assignment_workflow(
+    service: AssignmentService,
+    equipment_service: EquipmentService,
+    employee,
+):
+    """Assign, list, return and audit one demo laptop."""
+    _print_heading("Assignment workflow (LT-0001 → EMP-0001)")
+
+    equipment_item = None
+    for item in equipment_service.list_equipment():
+        if item.asset_code == "LT-0001":
+            equipment_item = item
+            break
+
+    if equipment_item is None:
+        print("  LT-0001 is missing; assignment demo skipped.")
+        return
+
+    active_assignment = service.get_active_assignment_for_equipment(
+        equipment_item.id
+    )
+    if active_assignment is None:
+        try:
+            assignment = service.assign_equipment(
+                {
+                    "equipment_id": equipment_item.id,
+                    "employee_id": employee.id,
+                    "condition_at_delivery": "GOOD",
+                    "expected_return_date": (
+                        date.today() + timedelta(days=30)
+                    ).isoformat(),
+                    "notes": DEMO_ASSIGNMENT_NOTE,
+                }
+            )
+        except AppError as error:
+            # Expected business errors are shown like the future UI will
+            # show them. Unexpected bugs still crash loudly.
+            print(f"  could not assign LT-0001: {error}")
+            return
+        print(
+            f"  assigned: assignment #{assignment.id} "
+            f"{equipment_item.asset_code} -> {employee.employee_code}"
+        )
+    else:
+        assignment = active_assignment
+        print(
+            f"  LT-0001 is already assigned (assignment #{assignment.id})"
+        )
+
+    _print_heading("Active assignments")
+    active_assignments = service.list_active_assignments()
+    if not active_assignments:
+        print("  none")
+    for details in active_assignments:
+        print(
+            f"  #{details.assignment.id} {details.asset_code} -> "
+            f"{details.employee_code} {details.employee_name} "
+            f"[{details.status}]"
+        )
+
+    if assignment.notes == DEMO_ASSIGNMENT_NOTE:
+        returned = service.return_equipment(
+            assignment.id,
+            {
+                "condition_at_return": "GOOD",
+                "return_notes": "Demo return created by app.main",
+            },
+        )
+        print(
+            f"  returned: assignment #{returned.id} on "
+            f"{returned.returned_at} (condition: "
+            f"{returned.condition_at_return})"
+        )
+    else:
+        print("  active assignment was not created by the demo; left untouched")
+
+    _print_heading("Equipment assignment history (LT-0001)")
+    for details in service.get_equipment_history(equipment_item.id):
+        print(
+            f"  #{details.assignment.id} {details.employee_code} "
+            f"{details.assignment.assigned_at} → "
+            f"{details.assignment.returned_at or 'open'} [{details.status}]"
+        )
+
+    _print_heading("Employee assignment history (EMP-0001)")
+    for details in service.get_employee_history(employee.id):
+        print(
+            f"  #{details.assignment.id} {details.asset_code} "
+            f"{details.assignment.assigned_at} → "
+            f"{details.assignment.returned_at or 'open'} [{details.status}]"
+        )
+
+    _print_heading("Overdue assignments (as of today)")
+    overdue = service.list_overdue_assignments()
+    if not overdue:
+        print("  none")
+    for details in overdue:
+        print(
+            f"  #{details.assignment.id} {details.asset_code} expected "
+            f"{details.assignment.expected_return_date}"
+        )
+
+
 def _print_heading(title: str):
     """Print a demo section title between blank lines."""
     print()
@@ -174,7 +304,7 @@ def _print_heading(title: str):
 
 def main():
     """Entry point of the demonstration script."""
-    print("IT Asset & Maintenance Management System — Milestone 01 demo")
+    print("IT Asset & Maintenance Management System — Phase 02 demo")
     run_demo()
     print()
     print("Demo finished.")

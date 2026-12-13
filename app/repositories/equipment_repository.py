@@ -1,90 +1,27 @@
 """
 Database access for the ``equipment`` table.
 
-The repository is the ONLY module that knows how equipment rows are stored.
-It contains plain SQL executed with parameters (never with string
-concatenation of user input) and converts rows into ``Equipment`` model
-objects, so the rest of the application never touches raw tuples.
+The repository is the ONLY module that knows how equipment rows are
+stored. It uses SQLAlchemy Core expressions (never string-concatenated
+SQL) and converts rows into ``Equipment`` model objects, so the rest of
+the application never touches raw database rows.
 
-Each write method commits its own change immediately. There is no business
-logic here — the equipment service adds that on top.
+Business rules stay in ``EquipmentService``. This module only stores and
+retrieves data.
 """
 
-import sqlite3
-from typing import Optional
+from typing import Mapping, Optional
 
+from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy.exc import IntegrityError
+
+from app.core.database import equipment
 from app.core.exceptions import DatabaseError, NotFoundError
 from app.models.equipment import Equipment
-
-#: All equipment columns, in the order used by every SELECT in this module.
-_EQUIPMENT_COLUMNS = (
-    "id",
-    "asset_code",
-    "name",
-    "category",
-    "brand",
-    "model",
-    "serial_number",
-    "purchase_date",
-    "purchase_price",
-    "warranty_expiry",
-    "location",
-    "status",
-    "created_at",
-    "updated_at",
-)
-
-_SELECT = f"SELECT {', '.join(_EQUIPMENT_COLUMNS)} FROM equipment"
-
-_SQL_INSERT_EQUIPMENT = """
-    INSERT INTO equipment (
-        asset_code, name, category, brand, model, serial_number,
-        purchase_date, purchase_price, warranty_expiry, location, status
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-_SQL_SELECT_BY_ID = _SELECT + " WHERE id = ?"
-
-_SQL_SELECT_BY_ASSET_CODE = _SELECT + " WHERE asset_code = ?"
-
-_SQL_SELECT_ALL = _SELECT + " ORDER BY asset_code"
-
-_SQL_UPDATE_EQUIPMENT = """
-    UPDATE equipment
-    SET asset_code = ?,
-        name = ?,
-        category = ?,
-        brand = ?,
-        model = ?,
-        serial_number = ?,
-        purchase_date = ?,
-        purchase_price = ?,
-        warranty_expiry = ?,
-        location = ?,
-        status = ?,
-        updated_at = datetime('now')
-    WHERE id = ?
-"""
-
-# LIKE searches across the descriptive columns and the category; the
-# search term itself is always bound as a parameter, and the % wildcards
-# are added wrapper-free around the term inside the method below.
-_SQL_SEARCH_EQUIPMENT = (
-    _SELECT
-    + """
-    WHERE asset_code LIKE ?
-       OR name LIKE ?
-       OR category LIKE ?
-       OR brand LIKE ?
-       OR model LIKE ?
-       OR serial_number LIKE ?
-    ORDER BY asset_code
-"""
-)
+from app.repositories.base import BaseRepository, format_datetime
 
 
-def _row_to_equipment(row: sqlite3.Row) -> Equipment:
+def _row_to_equipment(row: Mapping) -> Equipment:
     """Turn one database row into an ``Equipment`` domain object."""
     return Equipment(
         id=row["id"],
@@ -99,158 +36,171 @@ def _row_to_equipment(row: sqlite3.Row) -> Equipment:
         warranty_expiry=row["warranty_expiry"],
         location=row["location"],
         status=row["status"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
+        created_at=format_datetime(row["created_at"]),
+        updated_at=format_datetime(row["updated_at"]),
     )
 
 
-class EquipmentRepository:
-    """Reads and writes equipment rows in SQLite."""
+def _equipment_values(equipment_item: Equipment) -> dict:
+    """Return the writable columns of an ``Equipment`` object."""
+    return {
+        "asset_code": equipment_item.asset_code,
+        "name": equipment_item.name,
+        "category": equipment_item.category,
+        "brand": equipment_item.brand,
+        "model": equipment_item.model,
+        "serial_number": equipment_item.serial_number,
+        "purchase_date": equipment_item.purchase_date,
+        "purchase_price": equipment_item.purchase_price,
+        "warranty_expiry": equipment_item.warranty_expiry,
+        "location": equipment_item.location,
+        "status": equipment_item.status,
+    }
 
-    def __init__(self, connection: sqlite3.Connection):
-        """Store the open connection this repository should use."""
-        self._connection = connection
 
-    def add(self, equipment: Equipment) -> Equipment:
+class EquipmentRepository(BaseRepository):
+    """Reads and writes equipment rows in SQLite or PostgreSQL."""
+
+    def add(self, equipment_item: Equipment, connection=None) -> Equipment:
         """Insert one equipment row and return the stored record.
 
         ``id``, ``created_at`` and ``updated_at`` are produced by the
         database, so the returned object is re-read from the table and
-        contains the real values.
+        contains the real values. Passing ``connection`` lets a caller
+        group this insert with other writes in one transaction.
         """
-        try:
-            cursor = self._connection.execute(
-                _SQL_INSERT_EQUIPMENT,
-                (
-                    equipment.asset_code,
-                    equipment.name,
-                    equipment.category,
-                    equipment.brand,
-                    equipment.model,
-                    equipment.serial_number,
-                    equipment.purchase_date,
-                    equipment.purchase_price,
-                    equipment.warranty_expiry,
-                    equipment.location,
-                    equipment.status,
-                ),
-            )
-        except sqlite3.IntegrityError as error:
-            # A constraint stopped the insert (for example a duplicated
-            # asset code). Undo the failed statement and report it clearly.
-            self._connection.rollback()
-            raise DatabaseError(
-                f"Equipment could not be stored. Rule broken: {error}"
-            ) from error
+        with self._write_connection(connection) as connection:
+            try:
+                result = connection.execute(
+                    insert(equipment).values(**_equipment_values(equipment_item))
+                )
+            except IntegrityError as error:
+                # A constraint stopped the insert (for example a duplicated
+                # asset code). The surrounding transaction rolls back.
+                raise DatabaseError(
+                    f"Equipment could not be stored. Rule broken: {error}"
+                ) from error
 
-        new_id = cursor.lastrowid
-        self._connection.commit()
-        return self.get(new_id)
+            new_id = result.inserted_primary_key[0]
+            return self.get(new_id, connection=connection)
 
-    def get(self, equipment_id: int) -> Optional[Equipment]:
-        """Return the equipment with this ID, or ``None`` if it is missing."""
-        row = self._connection.execute(
-            _SQL_SELECT_BY_ID, (equipment_id,)
-        ).fetchone()
+    def get(
+        self,
+        equipment_id: int,
+        connection=None,
+        for_update: bool = False,
+    ) -> Optional[Equipment]:
+        """Return the equipment with this ID, or ``None`` if it is missing.
+
+        ``for_update=True`` asks PostgreSQL to lock the row until the
+        transaction ends. SQLite ignores this clause, but its write
+        transactions are serialized anyway.
+        """
+        with self._read_connection(connection) as active_connection:
+            statement = select(equipment).where(equipment.c.id == equipment_id)
+            if for_update:
+                statement = statement.with_for_update()
+            row = active_connection.execute(statement).mappings().first()
+
         if row is None:
             return None
         return _row_to_equipment(row)
 
-    def get_by_asset_code(self, asset_code: str) -> Optional[Equipment]:
+    def get_by_asset_code(
+        self, asset_code: str, connection=None
+    ) -> Optional[Equipment]:
         """Return the equipment with this asset code, or ``None``."""
-        row = self._connection.execute(
-            _SQL_SELECT_BY_ASSET_CODE, (asset_code,)
-        ).fetchone()
+        with self._read_connection(connection) as active_connection:
+            row = active_connection.execute(
+                select(equipment).where(equipment.c.asset_code == asset_code)
+            ).mappings().first()
+
         if row is None:
             return None
         return _row_to_equipment(row)
 
-    def list_all(self) -> list[Equipment]:
+    def list_all(self, connection=None) -> list[Equipment]:
         """Return every equipment item, sorted by asset code."""
-        rows = self._connection.execute(_SQL_SELECT_ALL).fetchall()
+        with self._read_connection(connection) as active_connection:
+            rows = active_connection.execute(
+                select(equipment).order_by(equipment.c.asset_code)
+            ).mappings().all()
         return [_row_to_equipment(row) for row in rows]
 
-    def update(self, equipment: Equipment) -> Equipment:
+    def update(self, equipment_item: Equipment, connection=None) -> Equipment:
         """Overwrite an existing row with the values of this object.
 
         The statement refreshes ``updated_at`` automatically. Raises
         ``NotFoundError`` when no row with this ID exists.
         """
-        try:
-            cursor = self._connection.execute(
-                _SQL_UPDATE_EQUIPMENT,
-                (
-                    equipment.asset_code,
-                    equipment.name,
-                    equipment.category,
-                    equipment.brand,
-                    equipment.model,
-                    equipment.serial_number,
-                    equipment.purchase_date,
-                    equipment.purchase_price,
-                    equipment.warranty_expiry,
-                    equipment.location,
-                    equipment.status,
-                    equipment.id,
-                ),
-            )
-        except sqlite3.IntegrityError as error:
-            # Most likely: the asset code was changed to one that
-            # already belongs to another equipment item.
-            self._connection.rollback()
-            raise DatabaseError(
-                f"Equipment could not be updated. Rule broken: {error}"
-            ) from error
+        with self._write_connection(connection) as active_connection:
+            try:
+                result = active_connection.execute(
+                    update(equipment)
+                    .where(equipment.c.id == equipment_item.id)
+                    .values(
+                        **_equipment_values(equipment_item),
+                        updated_at=func.now(),
+                    )
+                )
+            except IntegrityError as error:
+                raise DatabaseError(
+                    f"Equipment could not be updated. Rule broken: {error}"
+                ) from error
 
-        if cursor.rowcount == 0:
-            self._connection.rollback()
-            raise NotFoundError(
-                f"No equipment item with id {equipment.id} exists."
-            )
+            if result.rowcount == 0:
+                raise NotFoundError(
+                    f"No equipment item with id {equipment_item.id} exists."
+                )
 
-        self._connection.commit()
-        return self.get(equipment.id)
+            return self.get(equipment_item.id, connection=active_connection)
 
-    def search_by_text(self, term: str) -> list[Equipment]:
+    def search_by_text(self, term: str, connection=None) -> list[Equipment]:
         """Return equipment that matches ``term`` in a searchable column.
 
         The match is a partial, case-insensitive match on asset code,
-        name, category, brand, model or serial number (SQLite's LIKE is
-        already case-insensitive for plain text).
+        name, category, brand, model or serial number. SQLAlchemy's
+        ``ilike`` produces the correct case-insensitive SQL for both
+        SQLite and PostgreSQL.
         """
         pattern = f"%{term}%"
-        parameters = (pattern,) * 6
-        rows = self._connection.execute(
-            _SQL_SEARCH_EQUIPMENT, parameters
-        ).fetchall()
+        searchable_columns = (
+            equipment.c.asset_code,
+            equipment.c.name,
+            equipment.c.category,
+            equipment.c.brand,
+            equipment.c.model,
+            equipment.c.serial_number,
+        )
+        statement = (
+            select(equipment)
+            .where(
+                or_(*[column.ilike(pattern) for column in searchable_columns])
+            )
+            .order_by(equipment.c.asset_code)
+        )
+        with self._read_connection(connection) as active_connection:
+            rows = active_connection.execute(statement).mappings().all()
         return [_row_to_equipment(row) for row in rows]
 
     def filter_by(
         self,
         category: Optional[str] = None,
         status: Optional[str] = None,
+        connection=None,
     ) -> list[Equipment]:
-        """Return equipment filtered by category and/or status.
-
-        Building the WHERE clause this way keeps the query fully
-        parameterized: only fixed SQL fragments are combined, the values
-        travel as ``?`` parameters. When both filters are ``None`` the
-        method simply returns everything (the service layer decides
-        whether that is allowed).
-        """
+        """Return equipment filtered by category and/or status."""
         conditions = []
-        parameters = []
         if category is not None:
-            conditions.append("category = ?")
-            parameters.append(category)
+            conditions.append(equipment.c.category == category)
         if status is not None:
-            conditions.append("status = ?")
-            parameters.append(status)
+            conditions.append(equipment.c.status == status)
 
-        sql = _SELECT
+        statement = select(equipment)
         if conditions:
-            sql = sql + " WHERE " + " AND ".join(conditions)
-        sql = sql + " ORDER BY asset_code"
+            statement = statement.where(*conditions)
+        statement = statement.order_by(equipment.c.asset_code)
 
-        rows = self._connection.execute(sql, parameters).fetchall()
+        with self._read_connection(connection) as active_connection:
+            rows = active_connection.execute(statement).mappings().all()
         return [_row_to_equipment(row) for row in rows]

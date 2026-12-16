@@ -47,6 +47,14 @@ from app.models.assignment import (
     DEFAULT_DELIVERY_CONDITION,
     EquipmentCondition,
 )
+from app.models.department import (
+    DEFAULT_DEPARTMENT_STATUS,
+    DepartmentStatus,
+)
+from app.models.employee import (
+    DEFAULT_EMPLOYEE_STATUS,
+    EmployeeStatus,
+)
 from app.models.equipment import (
     DEFAULT_EQUIPMENT_STATUS,
     EquipmentCategory,
@@ -131,6 +139,29 @@ departments = Table(
     metadata,
     Column("id", Integer, primary_key=True),
     Column("name", String, nullable=False, unique=True),
+    Column("description", Text, nullable=True),
+    Column(
+        "status",
+        String(20),
+        nullable=False,
+        server_default=DEFAULT_DEPARTMENT_STATUS,
+    ),
+    Column(
+        "created_at",
+        DateTime,
+        nullable=False,
+        server_default=func.now(),
+    ),
+    Column(
+        "updated_at",
+        DateTime,
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint(
+        f"status IN ({_fixed_values(DepartmentStatus)})",
+        name="ck_departments_status",
+    ),
 )
 
 employees = Table(
@@ -145,6 +176,28 @@ employees = Table(
         Integer,
         ForeignKey("departments.id", ondelete="RESTRICT"),
         nullable=False,
+    ),
+    Column(
+        "status",
+        String(20),
+        nullable=False,
+        server_default=DEFAULT_EMPLOYEE_STATUS,
+    ),
+    Column(
+        "created_at",
+        DateTime,
+        nullable=False,
+        server_default=func.now(),
+    ),
+    Column(
+        "updated_at",
+        DateTime,
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint(
+        f"status IN ({_fixed_values(EmployeeStatus)})",
+        name="ck_employees_status",
     ),
 )
 
@@ -420,6 +473,9 @@ maintenance_events = Table(
 # Indexes for columns that are searched or joined often.
 Index("idx_equipment_status", equipment.c.status)
 Index("idx_equipment_category", equipment.c.category)
+Index("idx_departments_status", departments.c.status)
+Index("idx_employees_department", employees.c.department_id)
+Index("idx_employees_status", employees.c.status)
 Index("idx_assignments_equipment", assignments.c.equipment_id)
 Index("idx_assignments_employee", assignments.c.employee_id)
 Index("idx_assignments_expected_return", assignments.c.expected_return_date)

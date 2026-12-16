@@ -1,11 +1,12 @@
 """Small, additive schema migrations for existing databases.
 
 The project started in Milestone 01 with an ``init_database`` helper that
-created the schema directly. Phase 02 added four columns to ``assignments``
-and Phase 03 adds the maintenance workflow columns to
-``maintenance_requests`` (plus history/lookup indexes). Instead of
-rebuilding the database (which would destroy history), this module checks
-each existing table and adds only the missing columns and indexes.
+created the schema directly. Phase 02 added four columns to ``assignments``,
+Phase 03 added the maintenance workflow columns to ``maintenance_requests``
+(plus history/lookup indexes), and Phase 04 adds the employee/department
+status, description and timestamp columns. Instead of rebuilding the
+database (which would destroy history), this module checks each existing
+table and adds only the missing columns and indexes.
 
 Design rules:
 
@@ -28,6 +29,45 @@ procedure.
 
 from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
+
+#: Columns added in Phase 04 to the existing ``departments`` table.
+#: ``description`` and the timestamps are nullable so the additive
+#: migration works on SQLite (which cannot add a column with a
+#: ``CURRENT_TIMESTAMP`` default) and so legacy rows keep honest "unknown"
+#: timestamps instead of a fabricated migration time.
+DEPARTMENT_MIGRATION_COLUMNS = {
+    "description": "TEXT",
+    "status": "VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'",
+    "created_at": "TIMESTAMP",
+    "updated_at": "TIMESTAMP",
+}
+
+#: Columns added in Phase 04 to the existing ``employees`` table.
+EMPLOYEE_MIGRATION_COLUMNS = {
+    "status": "VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'",
+    "created_at": "TIMESTAMP",
+    "updated_at": "TIMESTAMP",
+}
+
+#: Indexes for employee/department lookup paths. The names match
+#: ``app/core/database.py``.
+DEPARTMENT_MIGRATION_INDEXES = (
+    (
+        "CREATE INDEX IF NOT EXISTS idx_departments_status "
+        "ON departments (status)"
+    ),
+)
+
+EMPLOYEE_MIGRATION_INDEXES = (
+    (
+        "CREATE INDEX IF NOT EXISTS idx_employees_department "
+        "ON employees (department_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_employees_status "
+        "ON employees (status)"
+    ),
+)
 
 #: Columns added in Phase 02, in the order they are applied.
 #: The SQL types are portable between SQLite and PostgreSQL.
@@ -164,7 +204,7 @@ def _add_missing_columns(
 
 
 def migrate_schema(engine: Engine) -> list[str]:
-    """Upgrade an existing database to the current Phase 03 schema.
+    """Upgrade an existing database to the current Phase 04 schema.
 
     Returns the list of column names that were actually added. An empty
     list means the database was already up to date.
@@ -180,6 +220,26 @@ def migrate_schema(engine: Engine) -> list[str]:
     # on Windows, for example) tries to remove the database file.
     with engine.begin() as connection:
         table_names = set(inspect(connection).get_table_names())
+
+        if "departments" in table_names:
+            _add_missing_columns(
+                connection,
+                "departments",
+                DEPARTMENT_MIGRATION_COLUMNS,
+                applied_columns,
+            )
+            for index_sql in DEPARTMENT_MIGRATION_INDEXES:
+                connection.exec_driver_sql(index_sql)
+
+        if "employees" in table_names:
+            _add_missing_columns(
+                connection,
+                "employees",
+                EMPLOYEE_MIGRATION_COLUMNS,
+                applied_columns,
+            )
+            for index_sql in EMPLOYEE_MIGRATION_INDEXES:
+                connection.exec_driver_sql(index_sql)
 
         if "assignments" in table_names:
             _add_missing_columns(

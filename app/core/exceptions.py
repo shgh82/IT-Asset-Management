@@ -75,3 +75,24 @@ class DuplicateActiveMaintenanceError(DatabaseError):
     leaving foreign-key and CHECK failures visible as ordinary
     ``DatabaseError`` values.
     """
+
+
+class DuplicateEmployeeCodeError(DatabaseError):
+    """Raised when two employee rows would use the same employee code.
+
+    The UNIQUE constraint on ``employees.employee_code`` is the final
+    authority. This narrow subclass lets ``EmployeeService`` translate only
+    that conflict into a friendly ``ValidationError``; a missing department
+    (foreign key) or another integrity failure stays a plain
+    ``DatabaseError``.
+    """
+
+
+class DuplicateDepartmentNameError(DatabaseError):
+    """Raised when two departments would use the same name.
+
+    The UNIQUE constraint on ``departments.name`` protects the data even when
+    two requests pass the service-level duplicate check at the same time.
+    Only this specific conflict is translated into a friendly validation
+    message.
+    """

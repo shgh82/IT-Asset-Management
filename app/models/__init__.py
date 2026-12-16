@@ -6,8 +6,17 @@ from app.models.assignment import (
     AssignmentStatus,
     EquipmentCondition,
 )
-from app.models.department import Department
-from app.models.employee import Employee
+from app.models.department import (
+    DEFAULT_DEPARTMENT_STATUS,
+    Department,
+    DepartmentStatus,
+)
+from app.models.employee import (
+    DEFAULT_EMPLOYEE_STATUS,
+    Employee,
+    EmployeeDetails,
+    EmployeeStatus,
+)
 from app.models.equipment import (
     DEFAULT_EQUIPMENT_STATUS,
     Equipment,
@@ -32,6 +41,8 @@ from app.models.maintenance import (
 __all__ = [
     "ALLOWED_MAINTENANCE_TRANSITIONS",
     "DEFAULT_DELIVERY_CONDITION",
+    "DEFAULT_DEPARTMENT_STATUS",
+    "DEFAULT_EMPLOYEE_STATUS",
     "DEFAULT_EQUIPMENT_STATUS",
     "DEFAULT_MAINTENANCE_CATEGORY",
     "DEFAULT_MAINTENANCE_PRIORITY",
@@ -41,7 +52,10 @@ __all__ = [
     "AssignmentDetails",
     "AssignmentStatus",
     "Department",
+    "DepartmentStatus",
     "Employee",
+    "EmployeeDetails",
+    "EmployeeStatus",
     "Equipment",
     "EquipmentCategory",
     "EquipmentCondition",

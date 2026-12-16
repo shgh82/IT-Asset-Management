@@ -455,14 +455,15 @@ At the start of the audit:
 - the GitHub API confirmed the repository is public, `master` is the
   default branch, and both remote branches pointed at `9884815`.
 
-The audit changes are committed after this report is generated. The
-follow-up delivery commit records the exact audit commit SHA and verifies
-both remote branches. No force-push or history rewrite is used.
+The audit changes were committed as `cc32318` and pushed to both branches.
+No force-push or history rewrite was used. The follow-up
+delivery-verification commit records this SHA and the remote state.
 
-**Audit commit:** `PENDING — filled in by the delivery verification commit.`
+**Audit commit:** `cc32318` — `fix: close Phase 02 audit defects and verify PostgreSQL`
 
-After the audit commit, the tracked file count is 52 (the additional file
-is this report).
+After the audit commit, 52 files are tracked (the additional file is this
+report). Both remote branches were confirmed at the audit commit after the
+push.
 
 ---
 

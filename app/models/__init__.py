@@ -15,17 +15,28 @@ from app.models.equipment import (
     EquipmentStatus,
 )
 from app.models.maintenance import (
+    ALLOWED_MAINTENANCE_TRANSITIONS,
+    DEFAULT_MAINTENANCE_CATEGORY,
     DEFAULT_MAINTENANCE_PRIORITY,
     DEFAULT_MAINTENANCE_STATUS,
+    TERMINAL_MAINTENANCE_STATUSES,
+    MaintenanceCategory,
+    MaintenanceDetails,
+    MaintenanceEvent,
+    MaintenanceEventType,
     MaintenancePriority,
+    MaintenanceRequest,
     MaintenanceStatus,
 )
 
 __all__ = [
+    "ALLOWED_MAINTENANCE_TRANSITIONS",
     "DEFAULT_DELIVERY_CONDITION",
     "DEFAULT_EQUIPMENT_STATUS",
+    "DEFAULT_MAINTENANCE_CATEGORY",
     "DEFAULT_MAINTENANCE_PRIORITY",
     "DEFAULT_MAINTENANCE_STATUS",
+    "TERMINAL_MAINTENANCE_STATUSES",
     "Assignment",
     "AssignmentDetails",
     "AssignmentStatus",
@@ -35,6 +46,11 @@ __all__ = [
     "EquipmentCategory",
     "EquipmentCondition",
     "EquipmentStatus",
+    "MaintenanceCategory",
+    "MaintenanceDetails",
+    "MaintenanceEvent",
+    "MaintenanceEventType",
     "MaintenancePriority",
+    "MaintenanceRequest",
     "MaintenanceStatus",
 ]

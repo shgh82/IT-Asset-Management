@@ -44,13 +44,19 @@ class EquipmentService:
         """
         normalized = validate_equipment_data(dict(data))
 
-        # ASSIGNED is a workflow-managed state: it may only be created by
-        # AssignmentService together with an assignment record. Allowing
-        # it here would produce equipment that has no assignment history.
+        # ASSIGNED and IN_REPAIR are workflow-managed states: they may only
+        # be created by the assignment/maintenance services together with
+        # their matching history records. Allowing them here would produce
+        # equipment with no workflow record.
         if normalized["status"] == EquipmentStatus.ASSIGNED.value:
             raise ValidationError(
                 "New equipment cannot start as ASSIGNED. Use the assignment "
                 "workflow to assign it to an employee."
+            )
+        if normalized["status"] == EquipmentStatus.IN_REPAIR.value:
+            raise ValidationError(
+                "New equipment cannot start as IN_REPAIR. Use the "
+                "maintenance workflow to create a maintenance request."
             )
 
         existing = self._repository.get_by_asset_code(
@@ -119,12 +125,29 @@ class EquipmentService:
                     "assignment workflow. Return the equipment first."
                 )
             if (
+                existing.status == EquipmentStatus.IN_REPAIR.value
+                and requested_status != EquipmentStatus.IN_REPAIR.value
+            ):
+                raise ValidationError(
+                    "The status of an item under maintenance is managed by "
+                    "the maintenance workflow. Complete or cancel the "
+                    "maintenance request first."
+                )
+            if (
                 requested_status == EquipmentStatus.ASSIGNED.value
                 and existing.status != EquipmentStatus.ASSIGNED.value
             ):
                 raise ValidationError(
                     "Use the assignment workflow to mark equipment as "
                     "ASSIGNED."
+                )
+            if (
+                requested_status == EquipmentStatus.IN_REPAIR.value
+                and existing.status != EquipmentStatus.IN_REPAIR.value
+            ):
+                raise ValidationError(
+                    "Use the maintenance workflow to mark equipment as "
+                    "IN_REPAIR."
                 )
 
         current = asdict(existing)
@@ -162,6 +185,12 @@ class EquipmentService:
             raise ValidationError(
                 f"Equipment '{existing.asset_code}' is currently assigned. "
                 f"Return it through the assignment workflow before retiring it."
+            )
+        if existing.status == EquipmentStatus.IN_REPAIR.value:
+            raise ValidationError(
+                f"Equipment '{existing.asset_code}' is currently under "
+                f"maintenance. Complete or cancel the maintenance request "
+                f"before retiring it."
             )
         updated_model = replace(
             existing, status=EquipmentStatus.RETIRED.value

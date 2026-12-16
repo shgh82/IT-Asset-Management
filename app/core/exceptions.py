@@ -63,3 +63,15 @@ class DuplicateActiveAssignmentError(DatabaseError):
     validation message, instead of hiding unrelated foreign-key or CHECK
     failures behind an "already assigned" message.
     """
+
+
+class DuplicateActiveMaintenanceError(DatabaseError):
+    """Raised when an equipment item already has an active maintenance request.
+
+    The partial unique index ``uq_active_maintenance_per_equipment`` allows
+    many historical requests per device but only one ``OPEN`` or
+    ``IN_PROGRESS`` request. This narrow subclass lets the maintenance service
+    translate exactly that conflict into a friendly validation message while
+    leaving foreign-key and CHECK failures visible as ordinary
+    ``DatabaseError`` values.
+    """

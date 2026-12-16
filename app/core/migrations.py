@@ -1,10 +1,11 @@
-"""
-Small, additive schema migrations for existing databases.
+"""Small, additive schema migrations for existing databases.
 
 The project started in Milestone 01 with an ``init_database`` helper that
-created the schema directly. Phase 02 adds four columns to ``assignments``.
-Instead of rebuilding the database (which would destroy history), this
-module checks the existing table and adds only the missing columns.
+created the schema directly. Phase 02 added four columns to ``assignments``
+and Phase 03 adds the maintenance workflow columns to
+``maintenance_requests`` (plus history/lookup indexes). Instead of
+rebuilding the database (which would destroy history), this module checks
+each existing table and adds only the missing columns and indexes.
 
 Design rules:
 
@@ -15,12 +16,13 @@ Design rules:
 - **Portable.** The used DDL (``ALTER TABLE ... ADD COLUMN`` and
   ``CREATE INDEX IF NOT EXISTS``) is supported by SQLite and PostgreSQL.
 - **Fresh databases need nothing.** ``metadata.create_all`` already
-  creates the complete Phase 02 schema; the column check then finds
-  everything present.
+  creates the complete current schema (including the new
+  ``maintenance_events`` table); the column checks then find everything
+  present.
 
 Alembic was considered but not introduced: the existing project has no
-migration framework, and a single additive upgrade is easier to audit and
-explain. The completion report documents this decision and the rollback
+migration framework, and these additive upgrades are easier to audit and
+explain. The completion reports document this decision and the rollback
 procedure.
 """
 
@@ -58,16 +60,118 @@ ASSIGNMENT_MIGRATION_INDEXES = (
     ),
 )
 
+#: Columns added in Phase 03 to the existing ``maintenance_requests``
+#: table. ``repair_date``, ``repair_result`` and ``repair_cost`` already
+#: existed in the Phase 01 schema.
+MAINTENANCE_MIGRATION_COLUMNS = {
+    "category": "VARCHAR(20) NOT NULL DEFAULT 'CORRECTIVE'",
+    "requested_by_employee_id": (
+        "INTEGER REFERENCES employees (id) ON DELETE RESTRICT"
+    ),
+    "assigned_technician_id": (
+        "INTEGER REFERENCES employees (id) ON DELETE RESTRICT"
+    ),
+    "technician_assigned_at": "TIMESTAMP",
+    "started_at": "TIMESTAMP",
+    "completed_at": "TIMESTAMP",
+    "cancelled_at": "TIMESTAMP",
+    "diagnosis": "TEXT",
+    "work_performed": "TEXT",
+    "notes": "TEXT",
+}
+
+#: Indexes for maintenance search/join paths. The names match
+#: ``app/core/database.py``.
+MAINTENANCE_MIGRATION_INDEXES = (
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_equipment "
+        "ON maintenance_requests (equipment_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_status "
+        "ON maintenance_requests (status)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_priority "
+        "ON maintenance_requests (priority)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_category "
+        "ON maintenance_requests (category)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_technician "
+        "ON maintenance_requests (assigned_technician_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_requested_by "
+        "ON maintenance_requests (requested_by_employee_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_reported_at "
+        "ON maintenance_requests (reported_at)"
+    ),
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS "
+        "uq_active_maintenance_per_equipment "
+        "ON maintenance_requests (equipment_id) "
+        "WHERE status IN ('OPEN', 'IN_PROGRESS')"
+    ),
+)
+
+#: Indexes for the append-only maintenance history table. On upgraded
+#: databases ``create_all`` has just created that table; these statements
+#: make the migration guarantee the complete index set as well.
+MAINTENANCE_EVENT_INDEXES = (
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_events_request "
+        "ON maintenance_events (maintenance_request_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_events_technician "
+        "ON maintenance_events (technician_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_events_occurred_at "
+        "ON maintenance_events (occurred_at)"
+    ),
+)
+
+
+def _add_missing_columns(
+    connection,
+    table_name: str,
+    column_definitions: dict[str, str],
+    applied_columns: list[str],
+) -> None:
+    """Add any missing columns of one existing table in place."""
+    inspector = inspect(connection)
+    existing_columns = {
+        column["name"]
+        for column in inspector.get_columns(table_name)
+    }
+
+    for column_name, column_definition in column_definitions.items():
+        if column_name in existing_columns:
+            continue
+        # The column names/definitions are constants from this module,
+        # never user input, so building this DDL string is safe.
+        connection.exec_driver_sql(
+            f"ALTER TABLE {table_name} "
+            f"ADD COLUMN {column_name} {column_definition}"
+        )
+        applied_columns.append(column_name)
+
 
 def migrate_schema(engine: Engine) -> list[str]:
-    """Upgrade an existing database to the Phase 02 assignment schema.
+    """Upgrade an existing database to the current Phase 03 schema.
 
     Returns the list of column names that were actually added. An empty
     list means the database was already up to date.
 
-    The function only inspects and alters the ``assignments`` table. If
-    the table does not exist at all, ``Database.initialize`` has already
-    created it with the complete schema, so there is nothing to do.
+    The function only inspects and alters existing tables. If a table does
+    not exist at all, ``Database.initialize`` has already created it with
+    the complete schema, so there is nothing to add for that table.
     """
     applied_columns: list[str] = []
 
@@ -75,32 +179,30 @@ def migrate_schema(engine: Engine) -> list[str]:
     # also makes sure the connection is closed before the caller (tests
     # on Windows, for example) tries to remove the database file.
     with engine.begin() as connection:
-        inspector = inspect(connection)
-        table_names = inspector.get_table_names()
-        if "assignments" not in table_names:
-            return applied_columns
+        table_names = set(inspect(connection).get_table_names())
 
-        existing_columns = {
-            column["name"]
-            for column in inspector.get_columns("assignments")
-        }
-        missing_columns = [
-            name
-            for name in ASSIGNMENT_MIGRATION_COLUMNS
-            if name not in existing_columns
-        ]
-
-        for column_name in missing_columns:
-            column_definition = ASSIGNMENT_MIGRATION_COLUMNS[column_name]
-            # The column names/definitions are constants from this module,
-            # never user input, so building this DDL string is safe.
-            connection.exec_driver_sql(
-                f"ALTER TABLE assignments "
-                f"ADD COLUMN {column_name} {column_definition}"
+        if "assignments" in table_names:
+            _add_missing_columns(
+                connection,
+                "assignments",
+                ASSIGNMENT_MIGRATION_COLUMNS,
+                applied_columns,
             )
-            applied_columns.append(column_name)
+            for index_sql in ASSIGNMENT_MIGRATION_INDEXES:
+                connection.exec_driver_sql(index_sql)
 
-        for index_sql in ASSIGNMENT_MIGRATION_INDEXES:
-            connection.exec_driver_sql(index_sql)
+        if "maintenance_requests" in table_names:
+            _add_missing_columns(
+                connection,
+                "maintenance_requests",
+                MAINTENANCE_MIGRATION_COLUMNS,
+                applied_columns,
+            )
+            for index_sql in MAINTENANCE_MIGRATION_INDEXES:
+                connection.exec_driver_sql(index_sql)
+
+        if "maintenance_events" in table_names:
+            for index_sql in MAINTENANCE_EVENT_INDEXES:
+                connection.exec_driver_sql(index_sql)
 
     return applied_columns

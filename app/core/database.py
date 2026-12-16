@@ -53,8 +53,11 @@ from app.models.equipment import (
     EquipmentStatus,
 )
 from app.models.maintenance import (
+    DEFAULT_MAINTENANCE_CATEGORY,
     DEFAULT_MAINTENANCE_PRIORITY,
     DEFAULT_MAINTENANCE_STATUS,
+    MaintenanceCategory,
+    MaintenanceEventType,
     MaintenancePriority,
     MaintenanceStatus,
 )
@@ -218,14 +221,20 @@ maintenance_requests = Table(
     ),
     Column("description", Text, nullable=False),
     Column(
+        "category",
+        String(20),
+        nullable=False,
+        server_default=DEFAULT_MAINTENANCE_CATEGORY,
+    ),
+    Column(
         "priority",
-        String,
+        String(20),
         nullable=False,
         server_default=DEFAULT_MAINTENANCE_PRIORITY,
     ),
     Column(
         "status",
-        String,
+        String(20),
         nullable=False,
         server_default=DEFAULT_MAINTENANCE_STATUS,
     ),
@@ -235,9 +244,32 @@ maintenance_requests = Table(
         nullable=False,
         server_default=func.now(),
     ),
+    Column(
+        "requested_by_employee_id",
+        Integer,
+        ForeignKey("employees.id", ondelete="RESTRICT"),
+        nullable=True,
+    ),
+    Column(
+        "assigned_technician_id",
+        Integer,
+        ForeignKey("employees.id", ondelete="RESTRICT"),
+        nullable=True,
+    ),
+    Column("technician_assigned_at", DateTime, nullable=True),
+    Column("started_at", DateTime, nullable=True),
+    Column("completed_at", DateTime, nullable=True),
+    Column("cancelled_at", DateTime, nullable=True),
+    Column("diagnosis", Text, nullable=True),
+    Column("work_performed", Text, nullable=True),
     Column("repair_date", String, nullable=True),
     Column("repair_result", Text, nullable=True),
     Column("repair_cost", Float, nullable=True),
+    Column("notes", Text, nullable=True),
+    CheckConstraint(
+        f"category IN ({_fixed_values(MaintenanceCategory)})",
+        name="ck_maintenance_category",
+    ),
     CheckConstraint(
         f"priority IN ({_fixed_values(MaintenancePriority)})",
         name="ck_maintenance_priority",
@@ -250,6 +282,139 @@ maintenance_requests = Table(
         "repair_cost IS NULL OR repair_cost >= 0",
         name="ck_maintenance_cost",
     ),
+    # Completion can never happen without a start, nor before the start.
+    CheckConstraint(
+        "completed_at IS NULL OR "
+        "(started_at IS NOT NULL AND completed_at >= started_at)",
+        name="ck_maintenance_completed_after_started",
+    ),
+    # A cancellation can never happen before the request was reported.
+    CheckConstraint(
+        "cancelled_at IS NULL OR cancelled_at >= reported_at",
+        name="ck_maintenance_cancelled_after_reported",
+    ),
+    # A technician timestamp only makes sense together with a technician.
+    CheckConstraint(
+        "technician_assigned_at IS NULL "
+        "OR assigned_technician_id IS NOT NULL",
+        name="ck_maintenance_technician_timestamp",
+    ),
+    # Work cannot start before the request was reported, and an assignment
+    # cannot be recorded before the request existed.
+    CheckConstraint(
+        "started_at IS NULL OR started_at >= reported_at",
+        name="ck_maintenance_started_after_reported",
+    ),
+    CheckConstraint(
+        "technician_assigned_at IS NULL "
+        "OR technician_assigned_at >= reported_at",
+        name="ck_maintenance_technician_after_reported",
+    ),
+    # Started work always has a technician and can never be cancelled before
+    # it started (applies to an IN_PROGRESS -> CANCELLED row).
+    CheckConstraint(
+        "started_at IS NULL OR assigned_technician_id IS NOT NULL",
+        name="ck_maintenance_started_technician",
+    ),
+    CheckConstraint(
+        "started_at IS NULL OR cancelled_at IS NULL "
+        "OR cancelled_at >= started_at",
+        name="ck_maintenance_cancelled_after_started",
+    ),
+    # The stored status must agree with the timestamps/required fields.
+    CheckConstraint(
+        "status <> 'OPEN' OR "
+        "(started_at IS NULL AND completed_at IS NULL "
+        "AND cancelled_at IS NULL)",
+        name="ck_maintenance_open_fields",
+    ),
+    CheckConstraint(
+        "status <> 'IN_PROGRESS' OR "
+        "(started_at IS NOT NULL AND assigned_technician_id IS NOT NULL "
+        "AND completed_at IS NULL AND cancelled_at IS NULL)",
+        name="ck_maintenance_in_progress_fields",
+    ),
+    CheckConstraint(
+        "status <> 'COMPLETED' OR "
+        "(started_at IS NOT NULL AND completed_at IS NOT NULL "
+        "AND repair_result IS NOT NULL "
+        "AND assigned_technician_id IS NOT NULL "
+        "AND cancelled_at IS NULL)",
+        name="ck_maintenance_completed_fields",
+    ),
+    CheckConstraint(
+        "status <> 'CANCELLED' OR "
+        "(cancelled_at IS NOT NULL AND completed_at IS NULL)",
+        name="ck_maintenance_cancelled_fields",
+    ),
+)
+
+# One device may have many historical requests, but only ONE request may be
+# active (OPEN or IN_PROGRESS) at a time. Completed/cancelled rows are
+# ignored by this partial unique index, exactly like the assignment history
+# index.
+Index(
+    "uq_active_maintenance_per_equipment",
+    maintenance_requests.c.equipment_id,
+    unique=True,
+    sqlite_where=(
+        maintenance_requests.c.status.in_(
+            [
+                MaintenanceStatus.OPEN.value,
+                MaintenanceStatus.IN_PROGRESS.value,
+            ]
+        )
+    ),
+    postgresql_where=(
+        maintenance_requests.c.status.in_(
+            [
+                MaintenanceStatus.OPEN.value,
+                MaintenanceStatus.IN_PROGRESS.value,
+            ]
+        )
+    ),
+)
+
+maintenance_events = Table(
+    "maintenance_events",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column(
+        "maintenance_request_id",
+        Integer,
+        ForeignKey("maintenance_requests.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column("event_type", String(30), nullable=False),
+    Column("from_status", String(20), nullable=True),
+    Column("to_status", String(20), nullable=True),
+    Column(
+        "technician_id",
+        Integer,
+        ForeignKey("employees.id", ondelete="RESTRICT"),
+        nullable=True,
+    ),
+    Column("notes", Text, nullable=True),
+    Column(
+        "occurred_at",
+        DateTime,
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint(
+        f"event_type IN ({_fixed_values(MaintenanceEventType)})",
+        name="ck_maintenance_events_type",
+    ),
+    CheckConstraint(
+        "from_status IS NULL OR "
+        f"from_status IN ({_fixed_values(MaintenanceStatus)})",
+        name="ck_maintenance_events_from_status",
+    ),
+    CheckConstraint(
+        "to_status IS NULL OR "
+        f"to_status IN ({_fixed_values(MaintenanceStatus)})",
+        name="ck_maintenance_events_to_status",
+    ),
 )
 
 # Indexes for columns that are searched or joined often.
@@ -259,6 +424,30 @@ Index("idx_assignments_equipment", assignments.c.equipment_id)
 Index("idx_assignments_employee", assignments.c.employee_id)
 Index("idx_assignments_expected_return", assignments.c.expected_return_date)
 Index("idx_maintenance_equipment", maintenance_requests.c.equipment_id)
+Index("idx_maintenance_status", maintenance_requests.c.status)
+Index("idx_maintenance_priority", maintenance_requests.c.priority)
+Index("idx_maintenance_category", maintenance_requests.c.category)
+Index(
+    "idx_maintenance_technician",
+    maintenance_requests.c.assigned_technician_id,
+)
+Index(
+    "idx_maintenance_requested_by",
+    maintenance_requests.c.requested_by_employee_id,
+)
+Index("idx_maintenance_reported_at", maintenance_requests.c.reported_at)
+Index(
+    "idx_maintenance_events_request",
+    maintenance_events.c.maintenance_request_id,
+)
+Index(
+    "idx_maintenance_events_technician",
+    maintenance_events.c.technician_id,
+)
+Index(
+    "idx_maintenance_events_occurred_at",
+    maintenance_events.c.occurred_at,
+)
 
 
 def _enable_sqlite_foreign_keys(dbapi_connection, connection_record) -> None:
@@ -364,9 +553,10 @@ class Database:
         """Create missing tables and apply additive schema migrations.
 
         ``metadata.create_all`` is idempotent: existing tables are left
-        untouched. For databases created by Milestone 01, the small
-        migration in ``app/core/migrations.py`` then adds the new
-        assignment columns without deleting any row.
+        untouched, while missing tables (such as ``maintenance_events`` on a
+        Phase 02 database) are created. The additive migration in
+        ``app/core/migrations.py`` then adds any columns/indexes that an
+        older database is missing without deleting or rewriting rows.
 
         Returns the list of columns added by the migration (empty for a
         fresh or already upgraded database).
@@ -404,6 +594,7 @@ __all__ = [
     "departments",
     "employees",
     "equipment",
+    "maintenance_events",
     "maintenance_requests",
     "metadata",
 ]

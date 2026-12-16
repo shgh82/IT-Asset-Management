@@ -462,8 +462,9 @@ delivery-verification commit records this SHA and the remote state.
 **Audit commit:** `cc32318` — `fix: close Phase 02 audit defects and verify PostgreSQL`
 
 After the audit commit, 52 files are tracked (the additional file is this
-report). Both remote branches were confirmed at the audit commit after the
-push.
+report). Both remote branches were confirmed at `cc32318` immediately
+after the audit push, and again after the follow-up documentation commit;
+they currently point at the same commit.
 
 ---
 

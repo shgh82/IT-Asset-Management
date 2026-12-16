@@ -1,16 +1,18 @@
 """
 Command-line demonstration of the application core.
 
-Phase 02 has no graphical user interface yet. This script shows that the
+Phase 03 has no graphical user interface yet. This script shows that the
 whole stack works together:
 
     config → database initialization → repositories → services → output
 
 It is safe to run the demo any number of times: sample data is only
 created when it is not already there, and the demo assignment is returned
-immediately so the laptop stays available. This script is a
-demonstration, not part of the business logic — the real workflows live in
-the layers below.
+immediately so the laptop stays available. The demo maintenance request
+runs through its full lifecycle (created → technician assigned → started →
+work recorded → completed) and leaves the monitor available again, with
+history retained. This script is a demonstration, not part of the business
+logic — the real workflows live in the layers below.
 """
 
 from datetime import date, timedelta
@@ -25,8 +27,10 @@ from app.repositories.assignment_repository import AssignmentRepository
 from app.repositories.department_repository import DepartmentRepository
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.equipment_repository import EquipmentRepository
+from app.repositories.maintenance_repository import MaintenanceRepository
 from app.services.assignment_service import AssignmentService
 from app.services.equipment_service import EquipmentService
+from app.services.maintenance_service import MaintenanceService
 
 #: Sample equipment used by the demo; created only when still absent.
 DEMO_EQUIPMENT = [
@@ -70,16 +74,19 @@ DEMO_EQUIPMENT = [
 #: real assignment.
 DEMO_ASSIGNMENT_NOTE = "Demo assignment created by app.main"
 
+#: Mark the demo maintenance request so operators can recognize demo rows.
+DEMO_MAINTENANCE_NOTE = "Demo maintenance created by app.main"
+
 
 def run_demo():
-    """Initialize the database and walk through the Phase 02 workflows."""
+    """Initialize the database and walk through the Phase 02/03 workflows."""
     config = load_config()
     database = Database(config.database_url)
     added_columns = database.initialize()
 
     if added_columns:
         print(
-            "Database migrated; added assignment columns: "
+            "Database migrated; added columns: "
             + ", ".join(added_columns)
         )
 
@@ -88,6 +95,7 @@ def run_demo():
         employee_repository = EmployeeRepository(database)
         equipment_repository = EquipmentRepository(database)
         assignment_repository = AssignmentRepository(database)
+        maintenance_repository = MaintenanceRepository(database)
 
         equipment_service = EquipmentService(equipment_repository)
         assignment_service = AssignmentService(
@@ -96,6 +104,13 @@ def run_demo():
             equipment_repository,
             employee_repository,
         )
+        maintenance_service = MaintenanceService(
+            database,
+            maintenance_repository,
+            equipment_repository,
+            employee_repository,
+            assignment_repository,
+        )
 
         department, employee = _demo_master_data(
             department_repository, employee_repository
@@ -103,6 +118,9 @@ def run_demo():
         _demo_equipment_workflow(equipment_service)
         _demo_assignment_workflow(
             assignment_service, equipment_service, employee
+        )
+        _demo_maintenance_workflow(
+            maintenance_service, equipment_service, employee
         )
         _print_heading(
             f"Environment: {config.environment} | "
@@ -296,6 +314,108 @@ def _demo_assignment_workflow(
         )
 
 
+def _demo_maintenance_workflow(
+    service: MaintenanceService,
+    equipment_service: EquipmentService,
+    employee,
+):
+    """Run one monitor through the complete maintenance lifecycle."""
+    _print_heading("Maintenance workflow (MN-0001)")
+
+    equipment_item = None
+    for item in equipment_service.list_equipment():
+        if item.asset_code == "MN-0001":
+            equipment_item = item
+            break
+
+    if equipment_item is None:
+        print("  MN-0001 is missing; maintenance demo skipped.")
+        return
+
+    active_request = service.get_active_maintenance_request_for_equipment(
+        equipment_item.id
+    )
+    if active_request is not None:
+        print(
+            f"  MN-0001 already has active maintenance request "
+            f"#{active_request.id} [{active_request.status}]; "
+            f"left untouched"
+        )
+    else:
+        try:
+            request = service.create_maintenance_request(
+                {
+                    "equipment_id": equipment_item.id,
+                    "description": "Demo: monitor flickers at startup",
+                    "category": "CORRECTIVE",
+                    "priority": "MEDIUM",
+                    "requested_by_employee_id": employee.id,
+                    "notes": DEMO_MAINTENANCE_NOTE,
+                }
+            )
+            print(
+                f"  created: #{request.id} {request.reference} "
+                f"[{request.status}] {request.description}"
+            )
+            service.assign_technician(
+                request.id,
+                {
+                    "technician_id": employee.id,
+                    "notes": "Demo technician assignment",
+                },
+            )
+            service.start_maintenance(
+                request.id, {"notes": "Demo maintenance started"}
+            )
+            service.record_work(
+                request.id,
+                {
+                    "diagnosis": "Loose display cable",
+                    "work_performed": "Reseated display cable",
+                    "repair_cost": 0.0,
+                    "notes": "Demo work record",
+                },
+            )
+            completed = service.complete_maintenance(
+                request.id,
+                {
+                    "repair_result": "Display stable",
+                    "notes": "Demo maintenance completed",
+                },
+            )
+            print(
+                f"  completed: #{completed.id} {completed.reference} "
+                f"[{completed.status}] duration="
+                f"{completed.duration_minutes} min cost="
+                f"{completed.repair_cost}"
+            )
+            for event in service.get_maintenance_events(completed.id):
+                print(
+                    f"    event: {event.event_type:<22} "
+                    f"{event.from_status or '-':<11} -> "
+                    f"{event.to_status or '-':<11} {event.occurred_at}"
+                )
+        except AppError as error:
+            print(f"  could not run maintenance demo: {error}")
+            return
+
+    _print_heading("Maintenance history (MN-0001)")
+    history = service.get_equipment_maintenance_history(equipment_item.id)
+    if not history:
+        print("  none")
+    for details in history:
+        request = details.request
+        print(
+            f"  #{request.id} {request.reference} "
+            f"{request.category:<10} {request.priority:<6} "
+            f"[{request.status}] {request.reported_at}"
+        )
+    print(
+        f"  MN-0001 current status: "
+        f"{equipment_service.get_equipment(equipment_item.id).status}"
+    )
+
+
 def _print_heading(title: str):
     """Print a demo section title between blank lines."""
     print()
@@ -304,7 +424,7 @@ def _print_heading(title: str):
 
 def main():
     """Entry point of the demonstration script."""
-    print("IT Asset & Maintenance Management System — Phase 02 demo")
+    print("IT Asset & Maintenance Management System — Phase 03 demo")
     run_demo()
     print()
     print("Demo finished.")

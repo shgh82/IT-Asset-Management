@@ -11,12 +11,14 @@ import unittest
 from pathlib import Path
 
 from app.core.database import Database
-from app.models.department import Department
-from app.models.employee import Employee
+from app.models.department import Department, DepartmentStatus
+from app.models.employee import Employee, EmployeeStatus
 from app.models.equipment import Equipment, EquipmentCategory, EquipmentStatus
 from app.repositories.department_repository import DepartmentRepository
 from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.equipment_repository import EquipmentRepository
+from app.services.department_service import DepartmentService
+from app.services.employee_service import EmployeeService
 
 
 class DatabaseTestCase(unittest.TestCase):
@@ -37,9 +39,20 @@ class DatabaseTestCase(unittest.TestCase):
 
     # --- reusable master data ------------------------------------------
 
-    def make_department(self, name: str = "IT Support") -> Department:
+    def make_department(
+        self,
+        name: str = "IT Support",
+        description: str = None,
+        status: str = DepartmentStatus.ACTIVE.value,
+    ) -> Department:
         """Create and return a department with a unique name."""
-        return DepartmentRepository(self.database).add(Department(name=name))
+        return DepartmentRepository(self.database).add(
+            Department(
+                name=name,
+                description=description,
+                status=status,
+            )
+        )
 
     def make_employee(
         self,
@@ -47,6 +60,7 @@ class DatabaseTestCase(unittest.TestCase):
         employee_code: str = "EMP-0001",
         full_name: str = "Jane Doe",
         phone: str = None,
+        status: str = EmployeeStatus.ACTIVE.value,
     ) -> Employee:
         """Create and return an employee (department is created if omitted)."""
         if department_id is None:
@@ -57,7 +71,24 @@ class DatabaseTestCase(unittest.TestCase):
                 full_name=full_name,
                 department_id=department_id,
                 phone=phone,
+                status=status,
             )
+        )
+
+    def make_department_service(self) -> DepartmentService:
+        """Build a department service against this test database."""
+        return DepartmentService(
+            self.database,
+            DepartmentRepository(self.database),
+            EmployeeRepository(self.database),
+        )
+
+    def make_employee_service(self) -> EmployeeService:
+        """Build an employee service against this test database."""
+        return EmployeeService(
+            self.database,
+            EmployeeRepository(self.database),
+            DepartmentRepository(self.database),
         )
 
     def build_equipment(self, **overrides) -> Equipment:

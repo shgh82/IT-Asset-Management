@@ -102,6 +102,22 @@ class DatabaseInitializationTests(DatabaseTestCase):
         self.assertEqual(row["asset_code"], "LT-0001")
         self.assertEqual(row["name"], "Demo Laptop")
 
+    def test_phase_four_indexes_exist(self):
+        """The employee/department lookup indexes are created."""
+        with self.database.connect() as connection:
+            inspector = inspect(connection)
+            department_indexes = {
+                index["name"]
+                for index in inspector.get_indexes("departments")
+            }
+            employee_indexes = {
+                index["name"]
+                for index in inspector.get_indexes("employees")
+            }
+        self.assertIn("idx_departments_status", department_indexes)
+        self.assertIn("idx_employees_department", employee_indexes)
+        self.assertIn("idx_employees_status", employee_indexes)
+
 
 class EquipmentTableRuleTests(DatabaseTestCase):
     """Integrity rules of the equipment table itself."""
@@ -179,6 +195,70 @@ class DepartmentTableRuleTests(DatabaseTestCase):
         insert_row(self.database, departments, {"name": "IT Support"})
         with self.assertRaises(IntegrityError):
             insert_row(self.database, departments, {"name": "IT Support"})
+
+    def test_new_department_gets_active_status_and_timestamps(self):
+        insert_row(self.database, departments, {"name": "IT Support"})
+        with self.database.connect() as connection:
+            row = connection.execute(
+                select(departments).where(departments.c.id == 1)
+            ).mappings().one()
+        self.assertEqual(row["status"], "ACTIVE")
+        self.assertIsNone(row["description"])
+        self.assertIsNotNone(row["created_at"])
+        self.assertIsNotNone(row["updated_at"])
+
+    def test_unknown_department_status_is_rejected(self):
+        with self.assertRaises(IntegrityError):
+            insert_row(
+                self.database,
+                departments,
+                {"name": "IT Support", "status": "ARCHIVED"},
+            )
+
+
+class EmployeeTableRuleTests(DatabaseTestCase):
+    """Integrity rules of the employees table itself."""
+
+    def _department_id(self) -> int:
+        return insert_row(self.database, departments, {"name": "IT Support"})
+
+    def test_new_employee_gets_active_status_and_timestamps(self):
+        department_id = self._department_id()
+        insert_row(
+            self.database,
+            employees,
+            {
+                "employee_code": "EMP-0001",
+                "full_name": "Jane Doe",
+                "department_id": department_id,
+            },
+        )
+        with self.database.connect() as connection:
+            row = connection.execute(
+                select(employees).where(employees.c.id == 1)
+            ).mappings().one()
+        self.assertEqual(row["status"], "ACTIVE")
+        self.assertIsNotNone(row["created_at"])
+        self.assertIsNotNone(row["updated_at"])
+
+    def test_unknown_employee_status_is_rejected(self):
+        department_id = self._department_id()
+        with self.assertRaises(IntegrityError):
+            insert_row(
+                self.database,
+                employees,
+                {
+                    "employee_code": "EMP-0001",
+                    "full_name": "Jane Doe",
+                    "department_id": department_id,
+                    "status": "RETIRED",
+                },
+            )
+        with self.database.connect() as connection:
+            total = connection.execute(
+                select(func.count()).select_from(employees)
+            ).scalar_one()
+        self.assertEqual(total, 0)
 
 
 class EmployeeForeignKeyTests(DatabaseTestCase):

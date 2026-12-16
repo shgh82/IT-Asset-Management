@@ -24,6 +24,8 @@ from app.core.database import Database
 from app.core.exceptions import (
     DatabaseError,
     DuplicateActiveMaintenanceError,
+    DuplicateDepartmentNameError,
+    DuplicateEmployeeCodeError,
     ValidationError,
 )
 from app.models.department import Department
@@ -36,6 +38,8 @@ from app.repositories.employee_repository import EmployeeRepository
 from app.repositories.equipment_repository import EquipmentRepository
 from app.repositories.maintenance_repository import MaintenanceRepository
 from app.services.assignment_service import AssignmentService
+from app.services.department_service import DepartmentService
+from app.services.employee_service import EmployeeService
 from app.services.maintenance_service import MaintenanceService
 
 POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL", "").strip()
@@ -934,8 +938,16 @@ class PostgresLegacyMaintenanceMigrationTests(unittest.TestCase):
                     "diagnosis",
                     "work_performed",
                     "notes",
+                    # Phase 04 master-data columns.
+                    "description",
+                    "status",
+                    "created_at",
+                    "updated_at",
                 },
             )
+            self.assertEqual(added.count("status"), 2)
+            self.assertEqual(added.count("created_at"), 2)
+            self.assertEqual(added.count("updated_at"), 2)
 
             legacy = MaintenanceRepository(database).get(1)
             self.assertIsNotNone(legacy)
@@ -964,6 +976,26 @@ class PostgresLegacyMaintenanceMigrationTests(unittest.TestCase):
                     index["name"]
                     for index in inspector.get_indexes("maintenance_events")
                 }
+                department_indexes = {
+                    index["name"]
+                    for index in inspector.get_indexes("departments")
+                }
+                employee_indexes = {
+                    index["name"]
+                    for index in inspector.get_indexes("employees")
+                }
+                migrated_department = connection.execute(
+                    text(
+                        "SELECT name, description, status, created_at, "
+                        "updated_at FROM departments WHERE id = 1"
+                    )
+                ).mappings().one()
+                migrated_employee = connection.execute(
+                    text(
+                        "SELECT employee_code, status, created_at, "
+                        "updated_at FROM employees WHERE id = 1"
+                    )
+                ).mappings().one()
                 assignment_note = connection.execute(
                     text("SELECT notes FROM assignments WHERE id = 1")
                 ).scalar_one()
@@ -971,6 +1003,20 @@ class PostgresLegacyMaintenanceMigrationTests(unittest.TestCase):
                     text("SELECT returned_at FROM assignments WHERE id = 1")
                 ).scalar_one()
             self.assertIn("maintenance_events", tables)
+            self.assertEqual(migrated_department["name"], "IT Support")
+            self.assertEqual(migrated_department["status"], "ACTIVE")
+            self.assertIsNone(migrated_department["description"])
+            self.assertIsNone(migrated_department["created_at"])
+            self.assertIsNone(migrated_department["updated_at"])
+            self.assertEqual(
+                migrated_employee["employee_code"], "EMP-0001"
+            )
+            self.assertEqual(migrated_employee["status"], "ACTIVE")
+            self.assertIsNone(migrated_employee["created_at"])
+            self.assertIsNone(migrated_employee["updated_at"])
+            self.assertIn("idx_departments_status", department_indexes)
+            self.assertIn("idx_employees_department", employee_indexes)
+            self.assertIn("idx_employees_status", employee_indexes)
             self.assertTrue(
                 {
                     "idx_maintenance_equipment",
@@ -1009,6 +1055,553 @@ class PostgresLegacyMaintenanceMigrationTests(unittest.TestCase):
             self.assertEqual(database.initialize(), [])
         finally:
             database.dispose()
+
+
+@unittest.skipUnless(POSTGRES_URL, SKIP_REASON)
+class PostgresEmployeeDepartmentIntegrationTests(unittest.TestCase):
+    """Phase 04 employee/department workflows on real PostgreSQL."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema_name, cls.connect_args = _create_schema("phase04_test")
+
+    @classmethod
+    def tearDownClass(cls):
+        _drop_schema(cls.schema_name)
+
+    def setUp(self):
+        self.database = Database(POSTGRES_URL, connect_args=self.connect_args)
+        self.database.initialize()
+        with self.database.transaction() as connection:
+            connection.execute(
+                text(
+                    "TRUNCATE maintenance_events, maintenance_requests, "
+                    "assignments, employees, equipment, departments "
+                    "RESTART IDENTITY CASCADE"
+                )
+            )
+
+        self.department_repository = DepartmentRepository(self.database)
+        self.employee_repository = EmployeeRepository(self.database)
+        self.equipment_repository = EquipmentRepository(self.database)
+        self.assignment_repository = AssignmentRepository(self.database)
+        self.maintenance_repository = MaintenanceRepository(self.database)
+        self.department_service = DepartmentService(
+            self.database,
+            self.department_repository,
+            self.employee_repository,
+        )
+        self.employee_service = EmployeeService(
+            self.database,
+            self.employee_repository,
+            self.department_repository,
+        )
+        self.assignment_service = AssignmentService(
+            self.database,
+            self.assignment_repository,
+            self.equipment_repository,
+            self.employee_repository,
+        )
+        self.maintenance_service = MaintenanceService(
+            self.database,
+            self.maintenance_repository,
+            self.equipment_repository,
+            self.employee_repository,
+            self.assignment_repository,
+        )
+
+        self.department = self.department_service.create_department(
+            {"name": "IT Support"}
+        )
+        self.other_department = self.department_service.create_department(
+            {"name": "Finance"}
+        )
+        self.employee = self.employee_service.create_employee(
+            {
+                "employee_code": "EMP-0001",
+                "full_name": "Jane Doe",
+                "department_id": self.department.id,
+            }
+        )
+        self.other_employee = self.employee_service.create_employee(
+            {
+                "employee_code": "EMP-0002",
+                "full_name": "John Smith",
+                "department_id": self.other_department.id,
+            }
+        )
+
+    def tearDown(self):
+        self.database.dispose()
+
+    def query_scalar(self, sql: str):
+        with self.database.connect() as connection:
+            return connection.execute(text(sql)).scalar_one()
+
+    def make_equipment(self, asset_code: str = "LT-0001"):
+        return self.equipment_repository.add(
+            Equipment(
+                asset_code=asset_code,
+                name="Demo Laptop",
+                category="LAPTOP",
+                purchase_date="2024-01-15",
+                status="IN_STOCK",
+            )
+        )
+
+    def assign(self, equipment_item, employee, assigned_at="2025-01-10 09:00:00"):
+        return self.assignment_service.assign_equipment(
+            {
+                "equipment_id": equipment_item.id,
+                "employee_id": employee.id,
+                "assigned_at": assigned_at,
+                "condition_at_delivery": "GOOD",
+                "notes": "Issued for project work",
+            }
+        )
+
+    def test_employee_lifecycle_assignment_and_transfer_history_on_postgres(self):
+        first_equipment = self.make_equipment("LT-0001")
+        first_assignment = self.assign(first_equipment, self.employee)
+        self.assertEqual(
+            self.equipment_repository.get(first_equipment.id).status,
+            "ASSIGNED",
+        )
+
+        with self.assertRaisesRegex(ValidationError, "still holds 1"):
+            self.employee_service.deactivate_employee(self.employee.id)
+        returned = self.assignment_service.return_equipment(
+            first_assignment.id,
+            {
+                "returned_at": "2025-01-20 10:00:00",
+                "condition_at_return": "GOOD",
+                "return_notes": "Returned before offboarding",
+            },
+        )
+        self.assertEqual(returned.returned_at, "2025-01-20 10:00:00")
+
+        deactivated = self.employee_service.deactivate_employee(
+            self.employee.id
+        )
+        self.assertEqual(deactivated.status, "INACTIVE")
+        self.assertEqual(
+            self.query_scalar("SELECT status FROM employees WHERE id = 1"),
+            "INACTIVE",
+        )
+        self.assertEqual(
+            self.query_scalar("SELECT COUNT(*) FROM assignments"), 1
+        )
+
+        second_equipment = self.make_equipment("LT-0002")
+        with self.assertRaisesRegex(ValidationError, "inactive"):
+            self.assign(second_equipment, self.employee)
+        self.assertEqual(
+            self.equipment_repository.get(second_equipment.id).status,
+            "IN_STOCK",
+        )
+        self.assertEqual(
+            self.query_scalar("SELECT COUNT(*) FROM assignments"), 1
+        )
+
+        self.employee_service.reactivate_employee(self.employee.id)
+
+        # Transfer to another department: only the employee row changes;
+        # the assignment rows keep their employee reference and facts.
+        transferred = self.employee_service.update_employee(
+            self.employee.id,
+            {"department_id": self.other_department.id},
+        )
+        self.assertEqual(transferred.department_id, self.other_department.id)
+        self.assertEqual(
+            self.assignment_repository.get(first_assignment.id).employee_id,
+            self.employee.id,
+        )
+        self.assertEqual(
+            self.assignment_repository.get(first_assignment.id).returned_at,
+            "2025-01-20 10:00:00",
+        )
+
+        second_assignment = self.assign(
+            second_equipment, self.employee, "2025-01-21 09:00:00"
+        )
+        history = self.assignment_service.get_employee_history(
+            self.employee.id
+        )
+        self.assertEqual(
+            [item.assignment.id for item in history],
+            [second_assignment.id, first_assignment.id],
+        )
+        self.assertEqual(
+            self.query_scalar(
+                "SELECT COUNT(*) FROM assignments WHERE returned_at IS NULL"
+            ),
+            1,
+        )
+
+    def test_maintenance_technician_eligibility_and_history_on_postgres(self):
+        equipment_item = self.make_equipment("LT-0001")
+        request = self.maintenance_service.create_maintenance_request(
+            {
+                "equipment_id": equipment_item.id,
+                "description": "Laptop does not power on",
+                "category": "CORRECTIVE",
+                "priority": "HIGH",
+                "requested_by_employee_id": self.other_employee.id,
+                "reported_at": "2025-01-10 09:00:00",
+            }
+        )
+        self.employee_service.deactivate_employee(self.employee.id)
+        with self.assertRaisesRegex(ValidationError, "inactive"):
+            self.maintenance_service.assign_technician(
+                request.id,
+                {
+                    "technician_id": self.employee.id,
+                    "assigned_at": "2025-01-10 10:00:00",
+                },
+            )
+        self.assertEqual(
+            self.query_scalar("SELECT COUNT(*) FROM maintenance_events"), 1
+        )
+
+        self.employee_service.reactivate_employee(self.employee.id)
+        self.maintenance_service.assign_technician(
+            request.id,
+            {
+                "technician_id": self.employee.id,
+                "assigned_at": "2025-01-10 10:00:00",
+            },
+        )
+        with self.assertRaisesRegex(ValidationError, "technician"):
+            self.employee_service.deactivate_employee(self.employee.id)
+
+        self.maintenance_service.start_maintenance(
+            request.id, {"started_at": "2025-01-10 11:00:00"}
+        )
+        self.maintenance_service.complete_maintenance(
+            request.id,
+            {
+                "completed_at": "2025-01-11 12:00:00",
+                "repair_result": "Working normally",
+                "work_performed": "Replaced power supply",
+            },
+        )
+        deactivated = self.employee_service.deactivate_employee(
+            self.employee.id
+        )
+        self.assertEqual(deactivated.status, "INACTIVE")
+        self.assertEqual(
+            self.query_scalar(
+                "SELECT assigned_technician_id FROM maintenance_requests "
+                "WHERE id = 1"
+            ),
+            self.employee.id,
+        )
+        self.assertEqual(
+            self.query_scalar("SELECT COUNT(*) FROM maintenance_events"), 4
+        )
+        history = self.maintenance_service.get_technician_maintenance_history(
+            self.employee.id
+        )
+        self.assertEqual([item.request.id for item in history], [request.id])
+        self.assertEqual(history[0].request.status, "COMPLETED")
+        self.assertEqual(history[0].technician_code, "EMP-0001")
+
+    def test_postgres_unique_and_check_errors_are_translated_precisely(self):
+        with self.assertRaises(DuplicateDepartmentNameError):
+            self.department_repository.add(Department(name="IT Support"))
+        with self.assertRaises(DatabaseError) as department_check_error:
+            self.department_repository.add(
+                Department(name="Legacy", status="ARCHIVED")
+            )
+        self.assertNotIsInstance(
+            department_check_error.exception, DuplicateDepartmentNameError
+        )
+
+        with self.assertRaises(DuplicateEmployeeCodeError):
+            self.employee_repository.add(
+                Employee(
+                    employee_code="EMP-0001",
+                    full_name="Duplicate Code",
+                    department_id=self.department.id,
+                )
+            )
+        with self.assertRaises(DatabaseError) as employee_fk_error:
+            self.employee_repository.add(
+                Employee(
+                    employee_code="EMP-9000",
+                    full_name="Missing Department",
+                    department_id=999,
+                )
+            )
+        self.assertNotIsInstance(
+            employee_fk_error.exception, DuplicateEmployeeCodeError
+        )
+        with self.assertRaises(DatabaseError) as employee_check_error:
+            self.employee_repository.add(
+                Employee(
+                    employee_code="EMP-9001",
+                    full_name="Invalid Status",
+                    department_id=self.department.id,
+                    status="RETIRED",
+                )
+            )
+        self.assertNotIsInstance(
+            employee_check_error.exception, DuplicateEmployeeCodeError
+        )
+
+        with self.assertRaisesRegex(ValidationError, "already exists"):
+            self.department_service.create_department({"name": "Finance"})
+        with self.assertRaisesRegex(ValidationError, "already exists"):
+            self.employee_service.create_employee(
+                {
+                    "employee_code": "EMP-0002",
+                    "full_name": "Duplicate Service Code",
+                    "department_id": self.department.id,
+                }
+            )
+        with self.assertRaisesRegex(ValidationError, "already exists"):
+            self.employee_service.update_employee(
+                self.employee.id, {"employee_code": "EMP-0002"}
+            )
+        self.assertEqual(
+            self.query_scalar("SELECT COUNT(*) FROM employees"), 2
+        )
+        self.assertEqual(
+            self.query_scalar("SELECT COUNT(*) FROM departments"), 2
+        )
+
+    def test_concurrent_employee_creation_same_code_has_one_winner(self):
+        results = []
+        barrier = threading.Barrier(2)
+
+        def try_to_create(department_id: int):
+            database = Database(
+                POSTGRES_URL, connect_args=self.connect_args
+            )
+            try:
+                service = EmployeeService(
+                    database,
+                    EmployeeRepository(database),
+                    DepartmentRepository(database),
+                )
+                barrier.wait(timeout=15)
+                try:
+                    saved = service.create_employee(
+                        {
+                            "employee_code": "EMP-RACE",
+                            "full_name": "Race Employee",
+                            "department_id": department_id,
+                        }
+                    )
+                    results.append(("ok", saved.id))
+                except (ValidationError, DatabaseError) as error:
+                    results.append(("rejected", str(error)))
+            finally:
+                database.dispose()
+
+        threads = [
+            threading.Thread(
+                target=try_to_create, args=(self.department.id,)
+            ),
+            threading.Thread(
+                target=try_to_create, args=(self.other_department.id,)
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 2)
+        self.assertEqual(
+            len([result for result in results if result[0] == "ok"]), 1
+        )
+        self.assertEqual(
+            len([result for result in results if result[0] == "rejected"]),
+            1,
+        )
+        self.assertEqual(
+            self.query_scalar(
+                "SELECT COUNT(*) FROM employees "
+                "WHERE employee_code = 'EMP-RACE'"
+            ),
+            1,
+        )
+
+    def test_concurrent_deactivation_and_assignment_have_one_winner(self):
+        equipment_item = self.make_equipment("LT-0001")
+        results = []
+        barrier = threading.Barrier(2)
+
+        def try_to_deactivate():
+            database = Database(
+                POSTGRES_URL, connect_args=self.connect_args
+            )
+            try:
+                service = EmployeeService(
+                    database,
+                    EmployeeRepository(database),
+                    DepartmentRepository(database),
+                )
+                barrier.wait(timeout=15)
+                try:
+                    service.deactivate_employee(self.employee.id)
+                    results.append(("deactivate", "ok"))
+                except (ValidationError, DatabaseError) as error:
+                    results.append(("deactivate", "rejected", str(error)))
+            finally:
+                database.dispose()
+
+        def try_to_assign():
+            database = Database(
+                POSTGRES_URL, connect_args=self.connect_args
+            )
+            try:
+                service = AssignmentService(
+                    database,
+                    AssignmentRepository(database),
+                    EquipmentRepository(database),
+                    EmployeeRepository(database),
+                )
+                barrier.wait(timeout=15)
+                try:
+                    service.assign_equipment(
+                        {
+                            "equipment_id": equipment_item.id,
+                            "employee_id": self.employee.id,
+                            "assigned_at": "2025-01-10 09:00:00",
+                            "condition_at_delivery": "GOOD",
+                        }
+                    )
+                    results.append(("assign", "ok"))
+                except (ValidationError, DatabaseError) as error:
+                    results.append(("assign", "rejected", str(error)))
+            finally:
+                database.dispose()
+
+        threads = [
+            threading.Thread(target=try_to_deactivate),
+            threading.Thread(target=try_to_assign),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 2)
+        winners = [result for result in results if result[1] == "ok"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(
+            len([result for result in results if result[1] == "rejected"]),
+            1,
+        )
+
+        employee_status = self.query_scalar(
+            "SELECT status FROM employees WHERE id = "
+            f"{self.employee.id}"
+        )
+        active_assignments = self.query_scalar(
+            "SELECT COUNT(*) FROM assignments WHERE returned_at IS NULL"
+        )
+        equipment_status = self.equipment_repository.get(
+            equipment_item.id
+        ).status
+        if winners[0][0] == "deactivate":
+            self.assertEqual(employee_status, "INACTIVE")
+            self.assertEqual(active_assignments, 0)
+            self.assertEqual(equipment_status, "IN_STOCK")
+        else:
+            self.assertEqual(employee_status, "ACTIVE")
+            self.assertEqual(active_assignments, 1)
+            self.assertEqual(equipment_status, "ASSIGNED")
+
+    def test_concurrent_department_deactivation_and_hiring_have_one_winner(self):
+        department = self.department_service.create_department(
+            {"name": "Operations"}
+        )
+        results = []
+        barrier = threading.Barrier(2)
+
+        def try_to_deactivate():
+            database = Database(
+                POSTGRES_URL, connect_args=self.connect_args
+            )
+            try:
+                service = DepartmentService(
+                    database,
+                    DepartmentRepository(database),
+                    EmployeeRepository(database),
+                )
+                barrier.wait(timeout=15)
+                try:
+                    service.deactivate_department(department.id)
+                    results.append(("deactivate", "ok"))
+                except (ValidationError, DatabaseError) as error:
+                    results.append(("deactivate", "rejected", str(error)))
+            finally:
+                database.dispose()
+
+        def try_to_create_employee():
+            database = Database(
+                POSTGRES_URL, connect_args=self.connect_args
+            )
+            try:
+                service = EmployeeService(
+                    database,
+                    EmployeeRepository(database),
+                    DepartmentRepository(database),
+                )
+                barrier.wait(timeout=15)
+                try:
+                    service.create_employee(
+                        {
+                            "employee_code": "EMP-RACE-DEPT",
+                            "full_name": "Hire Race",
+                            "department_id": department.id,
+                        }
+                    )
+                    results.append(("hire", "ok"))
+                except (ValidationError, DatabaseError) as error:
+                    results.append(("hire", "rejected", str(error)))
+            finally:
+                database.dispose()
+
+        threads = [
+            threading.Thread(target=try_to_deactivate),
+            threading.Thread(target=try_to_create_employee),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 2)
+        winners = [result for result in results if result[1] == "ok"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(
+            len([result for result in results if result[1] == "rejected"]),
+            1,
+        )
+
+        department_status = self.query_scalar(
+            f"SELECT status FROM departments WHERE id = {department.id}"
+        )
+        employee_count = self.query_scalar(
+            "SELECT COUNT(*) FROM employees "
+            f"WHERE department_id = {department.id}"
+        )
+        if winners[0][0] == "deactivate":
+            self.assertEqual(department_status, "INACTIVE")
+            self.assertEqual(employee_count, 0)
+        else:
+            self.assertEqual(department_status, "ACTIVE")
+            self.assertEqual(employee_count, 1)
 
 
 if __name__ == "__main__":

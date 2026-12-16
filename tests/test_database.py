@@ -21,6 +21,7 @@ from app.core.database import (
     departments,
     employees,
     equipment,
+    maintenance_events,
     maintenance_requests,
 )
 from app.models.department import Department
@@ -55,8 +56,8 @@ def equipment_values(**overrides) -> dict:
 class DatabaseInitializationTests(DatabaseTestCase):
     """Tests for initialize() and connection settings."""
 
-    def test_initialize_creates_all_five_tables(self):
-        """After initialization exactly the five planned tables exist."""
+    def test_initialize_creates_all_six_tables(self):
+        """After initialization exactly the six planned tables exist."""
         inspector = inspect(self.database.engine)
         self.assertEqual(
             set(inspector.get_table_names()),
@@ -66,6 +67,7 @@ class DatabaseInitializationTests(DatabaseTestCase):
                 "employees",
                 "assignments",
                 "maintenance_requests",
+                "maintenance_events",
             },
         )
 
@@ -366,57 +368,364 @@ class AssignmentHistoryTests(DatabaseTestCase):
 
 
 class MaintenanceTableRuleTests(DatabaseTestCase):
-    """Rules of the maintenance_requests table (workflow later)."""
+    """Rules of the maintenance tables: constraints, FKs and indexes."""
 
-    def _create_equipment(self):
-        return self.make_equipment().id
+    def _create_equipment(self, asset_code="LT-0001"):
+        return self.make_equipment(asset_code=asset_code).id
+
+    def _create_employee(self, code="EMP-0001"):
+        department = self.make_department(name=f"Dept {code}")
+        return self.make_employee(
+            department_id=department.id,
+            employee_code=code,
+            full_name="Jane Doe",
+        ).id
+
+    def _request(self, equipment_id, **overrides):
+        values = {
+            "equipment_id": equipment_id,
+            "description": "Broken screen",
+        }
+        values.update(overrides)
+        return values
+
+    def _assert_rejected(self, values):
+        with self.assertRaises(IntegrityError):
+            insert_row(self.database, maintenance_requests, values)
 
     def test_maintenance_request_requires_existing_equipment(self):
-        with self.assertRaises(IntegrityError):
-            insert_row(
-                self.database,
-                maintenance_requests,
-                {"equipment_id": 999, "description": "Broken screen"},
-            )
+        self._assert_rejected({"equipment_id": 999, "description": "Broken screen"})
 
     def test_negative_repair_cost_is_rejected(self):
         equipment_id = self._create_equipment()
-        with self.assertRaises(IntegrityError):
-            insert_row(
-                self.database,
-                maintenance_requests,
-                {
-                    "equipment_id": equipment_id,
-                    "description": "Broken screen",
-                    "repair_cost": -50.0,
-                },
-            )
+        self._assert_rejected(
+            self._request(equipment_id, repair_cost=-50.0)
+        )
 
     def test_unknown_maintenance_status_is_rejected(self):
         equipment_id = self._create_equipment()
-        with self.assertRaises(IntegrityError):
-            insert_row(
-                self.database,
-                maintenance_requests,
-                {
-                    "equipment_id": equipment_id,
-                    "description": "Broken screen",
-                    "status": "FINISHED",
-                },
-            )
+        self._assert_rejected(self._request(equipment_id, status="FINISHED"))
+
+    def test_unknown_priority_and_category_are_rejected(self):
+        equipment_id = self._create_equipment()
+        self._assert_rejected(self._request(equipment_id, priority="URGENT"))
+        self._assert_rejected(self._request(equipment_id, category="REPAIR"))
+
+    def test_requester_and_technician_require_existing_employees(self):
+        equipment_id = self._create_equipment()
+        self._assert_rejected(
+            self._request(equipment_id, requested_by_employee_id=999)
+        )
+        self._assert_rejected(
+            self._request(equipment_id, assigned_technician_id=999)
+        )
 
     def test_reported_at_is_set_automatically(self):
         equipment_id = self._create_equipment()
         insert_row(
             self.database,
             maintenance_requests,
-            {"equipment_id": equipment_id, "description": "Broken screen"},
+            self._request(equipment_id),
         )
         with self.database.connect() as connection:
-            reported_at = connection.execute(
-                select(maintenance_requests.c.reported_at)
-            ).scalar_one()
-        self.assertIsNotNone(reported_at)
+            row = connection.execute(select(maintenance_requests)).mappings().one()
+        self.assertIsNotNone(row["reported_at"])
+        self.assertEqual(row["category"], "CORRECTIVE")
+        self.assertEqual(row["priority"], "MEDIUM")
+        self.assertEqual(row["status"], "OPEN")
+        self.assertIsNone(row["requested_by_employee_id"])
+        self.assertIsNone(row["assigned_technician_id"])
+        self.assertIsNone(row["started_at"])
+        self.assertIsNone(row["completed_at"])
+        self.assertIsNone(row["cancelled_at"])
+
+    def test_only_one_active_maintenance_request_per_equipment(self):
+        equipment_id = self._create_equipment()
+        employee_id = self._create_employee()
+        completed = self._request(
+            equipment_id,
+            status="COMPLETED",
+            reported_at=datetime(2025, 1, 1, 9, 0),
+            assigned_technician_id=employee_id,
+            technician_assigned_at=datetime(2025, 1, 1, 9, 15),
+            started_at=datetime(2025, 1, 1, 10, 0),
+            completed_at=datetime(2025, 1, 1, 12, 0),
+            repair_result="Fixed",
+            repair_date="2025-01-01",
+        )
+        insert_row(self.database, maintenance_requests, completed)
+        # Another historical request is always allowed.
+        cancelled = self._request(
+            equipment_id,
+            status="CANCELLED",
+            reported_at=datetime(2025, 1, 2, 9, 0),
+            cancelled_at=datetime(2025, 1, 2, 9, 30),
+        )
+        insert_row(self.database, maintenance_requests, cancelled)
+
+        open_values = self._request(
+            equipment_id, reported_at=datetime(2025, 1, 3, 9, 0)
+        )
+        insert_row(self.database, maintenance_requests, open_values)
+        # A second OPEN request for the same equipment violates the partial
+        # unique index, including an IN_PROGRESS one.
+        self._assert_rejected(
+            self._request(equipment_id, reported_at=datetime(2025, 1, 4, 9, 0))
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="IN_PROGRESS",
+                reported_at=datetime(2025, 1, 4, 9, 0),
+                assigned_technician_id=employee_id,
+                technician_assigned_at=datetime(2025, 1, 4, 9, 15),
+                started_at=datetime(2025, 1, 4, 10, 0),
+            )
+        )
+
+        # A different equipment item can have its own active request.
+        other_id = self._create_equipment("LT-0002")
+        insert_row(
+            self.database,
+            maintenance_requests,
+            self._request(
+                other_id,
+                status="IN_PROGRESS",
+                reported_at=datetime(2025, 1, 4, 9, 0),
+                assigned_technician_id=employee_id,
+                technician_assigned_at=datetime(2025, 1, 4, 9, 15),
+                started_at=datetime(2025, 1, 4, 10, 0),
+            ),
+        )
+        self._assert_rejected(
+            self._request(other_id, reported_at=datetime(2025, 1, 5, 9, 0))
+        )
+
+    def test_status_fields_and_timestamp_order_constraints(self):
+        equipment_id = self._create_equipment()
+        employee_id = self._create_employee()
+        reported = datetime(2025, 1, 10, 9, 0)
+
+        # COMPLETED requires a start, completion time, result and technician.
+        self._assert_rejected(self._request(equipment_id, status="COMPLETED"))
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="COMPLETED",
+                started_at=datetime(2025, 1, 10, 10, 0),
+                repair_result="Fixed",
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="COMPLETED",
+                assigned_technician_id=employee_id,
+                started_at=datetime(2025, 1, 10, 10, 0),
+                completed_at=datetime(2025, 1, 10, 12, 0),
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="COMPLETED",
+                assigned_technician_id=employee_id,
+                started_at=datetime(2025, 1, 10, 10, 0),
+                completed_at=datetime(2025, 1, 10, 9, 59),
+                repair_result="Fixed",
+            )
+        )
+        # OPEN cannot carry workflow timestamps; IN_PROGRESS needs the start
+        # fields and no completion/cancellation.
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                started_at=datetime(2025, 1, 10, 10, 0),
+                assigned_technician_id=employee_id,
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="IN_PROGRESS",
+                assigned_technician_id=employee_id,
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="IN_PROGRESS",
+                started_at=datetime(2025, 1, 10, 10, 0),
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="IN_PROGRESS",
+                assigned_technician_id=employee_id,
+                started_at=datetime(2025, 1, 10, 10, 0),
+                completed_at=datetime(2025, 1, 10, 12, 0),
+            )
+        )
+        # CANCELLED needs cancelled_at, cannot have completed_at, and
+        # cancellation cannot precede reported/start times.
+        self._assert_rejected(self._request(equipment_id, status="CANCELLED"))
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="CANCELLED",
+                reported_at=reported,
+                cancelled_at=datetime(2025, 1, 10, 8, 59),
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="CANCELLED",
+                reported_at=reported,
+                assigned_technician_id=employee_id,
+                started_at=datetime(2025, 1, 10, 10, 0),
+                cancelled_at=datetime(2025, 1, 10, 9, 30),
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                status="CANCELLED",
+                reported_at=reported,
+                assigned_technician_id=employee_id,
+                started_at=datetime(2025, 1, 10, 10, 0),
+                completed_at=datetime(2025, 1, 10, 12, 0),
+                cancelled_at=datetime(2025, 1, 10, 13, 0),
+            )
+        )
+        # Start/assignment timestamps cannot precede reported_at, and a
+        # technician timestamp requires a technician.
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                reported_at=reported,
+                assigned_technician_id=employee_id,
+                started_at=datetime(2025, 1, 10, 8, 59),
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                reported_at=reported,
+                assigned_technician_id=employee_id,
+                technician_assigned_at=datetime(2025, 1, 10, 8, 59),
+            )
+        )
+        self._assert_rejected(
+            self._request(
+                equipment_id,
+                reported_at=reported,
+                technician_assigned_at=datetime(2025, 1, 10, 9, 30),
+            )
+        )
+
+    def test_maintenance_events_constraints_and_foreign_keys(self):
+        equipment_id = self._create_equipment()
+        employee_id = self._create_employee()
+        request_id = insert_row(
+            self.database,
+            maintenance_requests,
+            self._request(equipment_id),
+        )
+        insert_row(
+            self.database,
+            maintenance_events,
+            {
+                "maintenance_request_id": request_id,
+                "event_type": "CREATED",
+                "to_status": "OPEN",
+                "occurred_at": datetime(2025, 1, 10, 9, 0),
+                "notes": "Created",
+            },
+        )
+        insert_row(
+            self.database,
+            maintenance_events,
+            {
+                "maintenance_request_id": request_id,
+                "event_type": "TECHNICIAN_ASSIGNED",
+                "technician_id": employee_id,
+                "occurred_at": datetime(2025, 1, 10, 9, 30),
+            },
+        )
+
+        for values in (
+            {
+                "maintenance_request_id": 999,
+                "event_type": "CREATED",
+            },
+            {
+                "maintenance_request_id": request_id,
+                "event_type": "DELETED",
+            },
+            {
+                "maintenance_request_id": request_id,
+                "event_type": "UPDATED",
+                "from_status": "UNKNOWN",
+            },
+            {
+                "maintenance_request_id": request_id,
+                "event_type": "UPDATED",
+                "to_status": "UNKNOWN",
+            },
+            {
+                "maintenance_request_id": request_id,
+                "event_type": "TECHNICIAN_ASSIGNED",
+                "technician_id": 999,
+            },
+        ):
+            with self.assertRaises(IntegrityError):
+                insert_row(self.database, maintenance_events, values)
+
+        # History rows block deletion of the records they reference.
+        for table, row_id in (
+            (maintenance_requests, request_id),
+            (equipment, equipment_id),
+            (employees, employee_id),
+        ):
+            with self.assertRaises(IntegrityError):
+                with self.database.transaction() as connection:
+                    connection.execute(
+                        delete(table).where(table.c.id == row_id)
+                    )
+
+    def test_maintenance_indexes_exist(self):
+        self.database.initialize()
+        with self.database.connect() as connection:
+            inspector = inspect(connection)
+            request_indexes = {
+                index["name"]
+                for index in inspector.get_indexes("maintenance_requests")
+            }
+            event_indexes = {
+                index["name"]
+                for index in inspector.get_indexes("maintenance_events")
+            }
+        self.assertTrue(
+            {
+                "idx_maintenance_equipment",
+                "idx_maintenance_status",
+                "idx_maintenance_priority",
+                "idx_maintenance_category",
+                "idx_maintenance_technician",
+                "idx_maintenance_requested_by",
+                "idx_maintenance_reported_at",
+                "uq_active_maintenance_per_equipment",
+            }.issubset(request_indexes)
+        )
+        self.assertTrue(
+            {
+                "idx_maintenance_events_request",
+                "idx_maintenance_events_technician",
+                "idx_maintenance_events_occurred_at",
+            }.issubset(event_indexes)
+        )
 
 
 class TransactionRollbackTests(DatabaseTestCase):

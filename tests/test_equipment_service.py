@@ -254,6 +254,53 @@ class WorkflowStatusGuardTests(ServiceTestCase):
                 saved.id, {"status": EquipmentStatus.IN_STOCK.value}
             )
 
+    def test_creating_equipment_as_in_repair_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            self.service.create_equipment(
+                equipment_data(status=EquipmentStatus.IN_REPAIR.value)
+            )
+        self.assertEqual(self.service.list_equipment(), [])
+
+    def test_update_cannot_mark_equipment_as_in_repair(self):
+        saved = self.service.create_equipment(equipment_data())
+        with self.assertRaises(ValidationError):
+            self.service.update_equipment(
+                saved.id, {"status": EquipmentStatus.IN_REPAIR.value}
+            )
+        self.assertEqual(
+            self.service.get_equipment(saved.id).status,
+            EquipmentStatus.IN_STOCK.value,
+        )
+
+    def test_in_repair_status_is_owned_by_maintenance_workflow(self):
+        from dataclasses import replace
+
+        saved = self.service.create_equipment(equipment_data())
+        self.repository.update(
+            replace(saved, status=EquipmentStatus.IN_REPAIR.value)
+        )
+
+        with self.assertRaisesRegex(ValidationError, "under maintenance"):
+            self.service.deactivate_equipment(saved.id)
+        for target in (
+            EquipmentStatus.IN_STOCK.value,
+            EquipmentStatus.ASSIGNED.value,
+            EquipmentStatus.RETIRED.value,
+        ):
+            with self.assertRaisesRegex(ValidationError, "maintenance workflow"):
+                self.service.update_equipment(saved.id, {"status": target})
+        self.assertEqual(
+            self.service.get_equipment(saved.id).status,
+            EquipmentStatus.IN_REPAIR.value,
+        )
+
+        # Metadata edits that do not try to change status still work.
+        updated = self.service.update_equipment(
+            saved.id, {"location": "Repair bench"}
+        )
+        self.assertEqual(updated.location, "Repair bench")
+        self.assertEqual(updated.status, EquipmentStatus.IN_REPAIR.value)
+
 
 class DeactivationTests(ServiceTestCase):
     """Tests for deactivate_equipment() (the soft delete)."""

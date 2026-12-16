@@ -5,18 +5,53 @@ organization's IT equipment and its lifecycle: inventory, assignment
 history, maintenance records and reports. The primary user is the IT
 administrator.
 
-**Current state:** *Phase 03 — Maintenance Management* completed.
-The application now supports the full asset, assignment and maintenance
-lifecycles: maintenance requests with explicit status transitions,
-technician assignment/reassignment history, diagnosis/work/cost/result
-recording, calculated repair duration, history reports, PostgreSQL-safe
-transactions and row locking, and a test suite of **294 tests**. All 294
-pass when `TEST_POSTGRES_URL` points to a disposable PostgreSQL database;
-without it, 284 pass and the 10 PostgreSQL integration tests skip by
-design. See the [final Phase 03 audit](docs/PHASE_03_FINAL_AUDIT.md) and
-the [Phase 03 completion report](docs/PHASE_03_COMPLETION_REPORT.md).
+**Current state:** *Phase 04 — Employee & Department Management* completed.
+The application now has complete employee and department management
+workflows on top of the asset, assignment and maintenance lifecycles:
+department and employee search/filtering, explicit `ACTIVE`/`INACTIVE`
+lifecycles, enforced `ACTIVE` employee eligibility for new equipment
+assignments and maintenance technician roles, history-preserving transfers
+and safe deletion, PostgreSQL-safe row locking and a test suite of
+**447 tests**. All 447 pass when `TEST_POSTGRES_URL` points to a disposable
+PostgreSQL database; without it, 431 pass and the 16 PostgreSQL integration
+tests skip by design. See the [final Phase 04 audit](docs/PHASE_04_FINAL_AUDIT.md),
+the [Phase 04 completion report](docs/PHASE_04_COMPLETION_REPORT.md) and the
+[Phase 04 learning guide](docs/PHASE_04_LEARNING_GUIDE.md).
 
 ## Implemented features
+
+### Phase 04 — Employee & department management
+
+- Department management: create, read, list, search and filter departments;
+  optional `description`; update name/description; explicit `ACTIVE` /
+  `INACTIVE` lifecycle (`deactivate_department` / `reactivate_department`,
+  with `activate_department` alias); unique names.
+- Employee management: create, read, list, search and filter employees with
+  joined department names (`EmployeeDetails`); optional `phone`; update
+  descriptive fields or transfer departments; explicit `ACTIVE` / `INACTIVE`
+  lifecycle (`deactivate_employee` / `reactivate_employee`); unique employee
+  codes.
+- Lifecycle guardrails: `status` can never be set through normal update
+  validators; new employees, employee transfers and reactivations require an
+  existing `ACTIVE` department; in-place edits remain possible in an inactive
+  department; department deactivation is blocked while `ACTIVE` employees
+  belong; department deletion is blocked while any employee belongs.
+- History-preserving employee protections: deactivation is blocked while the
+  employee holds unreturned equipment or is the current technician on an
+  `OPEN`/`IN_PROGRESS` maintenance request; safe deletion is blocked when any
+  assignment, maintenance request or maintenance event refers to the
+  employee; transfers never rewrite assignment or maintenance history.
+- Phase 02/03 integration: inactive employees cannot receive new equipment
+  assignments or be assigned/reassigned as maintenance technicians; returns,
+  history reads and requester-only maintenance records continue to work.
+- Concurrency protection on PostgreSQL: employee/department row locks,
+  equipment-first then employee lock ordering (preventing an
+  assignment-vs-maintenance deadlock), precise duplicate-code/name conflict
+  translation, and two-thread tests for duplicate employee creation,
+  deactivation-vs-assignment and department-deactivation-vs-hiring races.
+- Additive, idempotent SQLite/PostgreSQL migration from Phase 01/02/03
+  schemas (`description`, `status`, timestamps and indexes); fresh schemas
+  include `ck_departments_status` / `ck_employees_status` CHECK constraints.
 
 ### Phase 03 — Maintenance management
 
@@ -93,9 +128,9 @@ IT-Asset-Management/
 │   ├── core/
 │   │   ├── config.py            # environment, database URL, production guard
 │   │   ├── database.py          # SQLAlchemy tables, engine, connections
-│   │   ├── migrations.py        # additive Phase 01/02 → Phase 03 upgrade
+│   │   ├── migrations.py        # additive Phase 01/02/03 → Phase 04 upgrade
 │   │   └── exceptions.py        # shared application exceptions
-│   ├── models/                  # dataclasses + enums (equipment, assignment, maintenance)
+│   ├── models/                  # dataclasses + enums (equipment, assignment, maintenance, employee, department)
 │   ├── repositories/
 │   │   ├── base.py              # shared connection/transaction helpers
 │   │   ├── equipment_repository.py
@@ -106,13 +141,17 @@ IT-Asset-Management/
 │   ├── validators/              # pure input validation
 │   │   ├── equipment_validator.py
 │   │   ├── assignment_validator.py
-│   │   └── maintenance_validator.py
+│   │   ├── maintenance_validator.py
+│   │   ├── employee_validator.py
+│   │   └── department_validator.py
 │   └── services/                # business rules and workflows
 │       ├── equipment_service.py
 │       ├── assignment_service.py
-│       └── maintenance_service.py
+│       ├── maintenance_service.py
+│       ├── employee_service.py
+│       └── department_service.py
 ├── data/                        # SQLite file lives here (gitignored)
-├── tests/                       # 294 unittest tests, isolated databases
+├── tests/                       # 447 unittest tests, isolated databases
 ├── docs/                        # architecture, database, algorithms, guides
 ├── requirements.txt
 ├── .env.example
@@ -167,7 +206,9 @@ assignments, return it, show equipment/employee assignment history and
 the overdue report; then create a monitor maintenance request, assign a
 technician, start work, record work, complete it and show its events and
 equipment maintenance history. It is safe to run repeatedly and does not
-modify workflows belonging to other users.
+modify workflows belonging to other users. Phase 04 adds no new demo steps;
+existing rows remain compatible through model defaults and the additive
+migration.
 
 Choose another SQLite file without changing code:
 
@@ -176,28 +217,39 @@ $env:IT_ASSET_MANAGEMENT_DB = "C:\path\to\other.db"
 python -m app.main
 ```
 
-## Upgrading a Phase 01/02 database
+## Upgrading a Phase 01/02/03 database
 
 Starting the application runs `Database.initialize()`:
 
 1. `metadata.create_all()` creates any missing tables (including
    `maintenance_events` on a Phase 02 database).
 2. `migrate_schema()` adds missing assignment columns (for Phase 01
-   databases) and the maintenance columns:
-   `category` (default `CORRECTIVE`), `requested_by_employee_id`,
-   `assigned_technician_id`, `technician_assigned_at`, `started_at`,
-   `completed_at`, `cancelled_at`, `diagnosis`, `work_performed`, `notes`.
+   databases), the maintenance columns (`category` default `CORRECTIVE`,
+   `requested_by_employee_id`, `assigned_technician_id`,
+   `technician_assigned_at`, `started_at`, `completed_at`, `cancelled_at`,
+   `diagnosis`, `work_performed`, `notes`) and the Phase 04 master-data
+   columns:
+   - `departments`: `description`, `status` (default `'ACTIVE'`),
+     `created_at`, `updated_at`;
+   - `employees`: `status` (default `'ACTIVE'`), `created_at`,
+     `updated_at`.
 3. It ensures the complete assignment, maintenance and maintenance-event
-   index sets (including both partial unique indexes).
+   index sets (including both partial unique indexes) plus Phase 04 indexes
+   `idx_departments_status`, `idx_employees_department` and
+   `idx_employees_status`.
 
 No row is deleted or rewritten; legacy maintenance rows receive category
-`CORRECTIVE` from the column default. The migration is verified on
-SQLite and PostgreSQL legacy schemas and is idempotent. Migrated tables
-do not gain the new CHECK constraints (SQLite/portable additive
-limitation); validators/services still enforce them and fresh schemas
-include all constraints. See
+`CORRECTIVE` from the column default, and legacy department/employee rows
+receive `status = 'ACTIVE'` with `NULL` description/timestamps because the
+older schemas did not record those facts. The migration is verified on
+SQLite (Phase 01/02/03 legacy schemas) and PostgreSQL (legacy schema
+upgrade) and is idempotent. Migrated tables do not gain the new CHECK
+constraints (SQLite/portable additive limitation); validators/services still
+enforce them and fresh schemas include all constraints. See
 [DATABASE_DESIGN.md § Migration](docs/DATABASE_DESIGN.md#12-migration-from-phase-01)
-for Phase 02 background.
+for Phase 02 background and the
+[Phase 04 completion report § 4.4](docs/PHASE_04_COMPLETION_REPORT.md) for
+Phase 04 migration and rollback guidance.
 
 ## Run the tests
 
@@ -208,11 +260,11 @@ python -m unittest discover -v
 Expected local result without PostgreSQL:
 
 ```
-Ran 294 tests in ...s
-OK (skipped=10)
+Ran 447 tests in ...s
+OK (skipped=16)
 ```
 
-(284 passed, 10 skipped; the skipped tests are all PostgreSQL integration
+(431 passed, 16 skipped; the skipped tests are all PostgreSQL integration
 tests.)
 
 Every test uses its own temporary SQLite database (or a temporary
@@ -228,10 +280,10 @@ $env:TEST_POSTGRES_URL = "postgresql+psycopg://user:pass@localhost:5432/it_asset
 python -m unittest tests.test_postgres_integration -v
 ```
 
-Without `TEST_POSTGRES_URL` the 10 PostgreSQL tests are skipped with an
-explicit reason. The final Phase 03 audit ran all 294 tests successfully
-against a disposable PostgreSQL 17.11 container: **294 passed** (see
-[PHASE_03_FINAL_AUDIT.md](docs/PHASE_03_FINAL_AUDIT.md)). The container
+Without `TEST_POSTGRES_URL` the 16 PostgreSQL tests are skipped with an
+explicit reason. The final Phase 04 audit ran all 447 tests successfully
+against a disposable PostgreSQL 17.11 container: **447 passed** (see
+[PHASE_04_FINAL_AUDIT.md](docs/PHASE_04_FINAL_AUDIT.md)). The container
 and temporary schemas were removed afterwards.
 
 Compile check (optional):
@@ -244,6 +296,9 @@ python -m compileall -q app tests
 
 | Scope | State |
 |---|---|
+| Employee/department module: create, read, list, search, filter, update, lifecycle, safe delete | done (backend services) |
+| Employee/department integration with assignment/maintenance eligibility and history preservation | done (row locks + equipment → employee lock order) |
+| Employee/department database constraints and additive migration | done (fresh-schema CHECK constraints; migration adds columns/indexes) |
 | Equipment module: create, read, list, search, filter, update, retire | done |
 | Assignment module: assign, return, overdue, equipment/employee history | done |
 | Maintenance module: requests, lifecycle, technician history, work records, history queries | done |
@@ -251,13 +306,16 @@ python -m compileall -q app tests
 | Maintenance database constraints and additive migration | done (fresh-schema CHECK constraints; migration adds columns/FKs/indexes) |
 | PostgreSQL production configuration and driver | implemented and live-verified with PostgreSQL 17.11 |
 | SQLite development/tests | done |
-| Legacy Phase 01/02 database migration | done and verified on SQLite and PostgreSQL copies/schemas |
-| Employee/department management UI/workflow | not yet (repositories only) |
+| Legacy Phase 01/02/03 database migration | done and verified on SQLite and PostgreSQL copies/schemas |
+| Employee/department management UI | not yet |
 | Dashboard / reports UI | not yet |
 | Graphical user interface | not yet (by design) |
 
 ## Documentation
 
+- [Final Phase 04 audit](docs/PHASE_04_FINAL_AUDIT.md)
+- [Phase 04 completion report](docs/PHASE_04_COMPLETION_REPORT.md)
+- [Phase 04 learning guide](docs/PHASE_04_LEARNING_GUIDE.md)
 - [Final Phase 03 audit](docs/PHASE_03_FINAL_AUDIT.md)
 - [Phase 03 completion report](docs/PHASE_03_COMPLETION_REPORT.md)
 - [Phase 03 learning guide](docs/PHASE_03_LEARNING_GUIDE.md)

@@ -6,6 +6,136 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and the project uses milestone-based versions because it is a course
 project rather than a published library.
 
+## [Phase 04] — 2026-12-16
+
+### Added
+
+- Employee and Department domain models (`app/models/department.py`,
+  `app/models/employee.py`): `DepartmentStatus` / `EmployeeStatus` enums
+  (`ACTIVE`, `INACTIVE`), `ACTIVE` defaults, `description`/`status`/
+  timestamps on departments, `status`/timestamps on employees, computed
+  `is_active` properties and joined `EmployeeDetails` with department name.
+- Pure input validators (`app/validators/department_validator.py`,
+  `app/validators/employee_validator.py`) for create, partial update,
+  filters, search term and IDs; immutable/unknown fields rejected; `status`
+  rejected in normal updates in favour of explicit lifecycle methods.
+- Repository capabilities:
+  - `DepartmentRepository`: `get_by_name`, search by name/description,
+    status filter, `update`, `delete`, `for_update` option on `get`, and
+    precise duplicate-name conflict translation.
+  - `EmployeeRepository`: `get_by_code`, joined `list_details` /
+    `list_by_department` with one query, `count_by_department`, `update`,
+    `delete`, `for_update` option on `get`, and precise duplicate-code
+    conflict translation.
+  - `AssignmentRepository`: `count_active_for_employee`,
+    `count_by_employee`.
+  - `MaintenanceRepository`: `count_active_for_technician`,
+    `count_references_by_employee`.
+- `DepartmentService` with create/get/list/search/filter, department
+  employee listing, name/description update, explicit
+  `deactivate_department` / `reactivate_department` (and
+  `activate_department` alias) and safe deletion.
+- `EmployeeService` with create/get/list/search/filter, active/inactive
+  lists, department listing, update/transfer, explicit
+  `deactivate_employee` / `reactivate_employee` with active equipment and
+  active maintenance-technician protection, and safe deletion blocked by
+  assignment/maintenance/event history.
+- Phase 04 schema on fresh databases:
+  - `departments`: nullable `description`, `status` default `ACTIVE`,
+    timestamps, `ck_departments_status` CHECK constraint and
+    `idx_departments_status` index.
+  - `employees`: `status` default `ACTIVE`, timestamps,
+    `ck_employees_status` CHECK constraint, `idx_employees_department` and
+    `idx_employees_status` indexes, existing `ON DELETE RESTRICT` FK to
+    departments.
+  - Narrow `DuplicateEmployeeCodeError` / `DuplicateDepartmentNameError`
+    exceptions so only exact code/name conflicts are translated to
+    `ValidationError`; FK/CHECK/NOT NULL failures remain `DatabaseError`.
+- Phase 02/03 integration:
+  - `AssignmentService.assign_equipment` locks equipment then employee
+    (`FOR UPDATE` on PostgreSQL) and requires an `ACTIVE` employee.
+  - `MaintenanceService.assign_technician` / `reassign_technician` locks
+    the technician employee row and requires `ACTIVE`.
+  - Inactive employees keep readable assignment/maintenance history and
+    equipment returns; department transfers never rewrite history.
+  - Department lifecycle guards: new employees, transfers and employee
+    reactivation require an `ACTIVE` department; department deactivation is
+    blocked while `ACTIVE` employees belong; department deletion is blocked
+    while any employee belongs.
+- Additive, idempotent Phase 01/02/03 → Phase 04 migration for SQLite and
+  PostgreSQL: adds missing department/employee columns/defaults and indexes
+  without deleting or rewriting rows; legacy master rows receive
+  `status = 'ACTIVE'` and `NULL` description/timestamps; documented
+  migration and rollback guidance.
+- 137 new Phase 04 tests in 7 new modules plus 16 expanded database,
+  migration and PostgreSQL tests; PostgreSQL coverage includes Phase 04
+  legacy migration assertions, lifecycle/integration tests and three
+  two-thread races (duplicate employee creation, deactivation vs
+  assignment, department deactivation vs hiring).
+- Phase 04 learning guide, completion report and final audit; updated
+  README and this changelog.
+
+### Changed
+
+- `app/models/__init__.py` exports the new status enums, defaults and
+  `EmployeeDetails`.
+- `Database.initialize()` / `migrate_schema()` now add Phase 04
+  master-data columns and indexes alongside earlier migrations.
+- `AssignmentService.assign_equipment` locks equipment before employee to
+  match the equipment-first lock order used by maintenance workflows.
+- `MaintenanceService.assign_technician` validates the employee under a row
+  lock before changing technician fields or history events.
+- Test support helpers now create status-aware departments/employees and
+  expose department/employee service factories.
+
+### Fixed
+
+- Found and fixed a PostgreSQL deadlock between concurrent equipment
+  assignment and maintenance-request creation caused by inconsistent lock
+  ordering; assignment now locks equipment first, then employee.
+- Prevented broad duplicate-name translation on SQLite: only SQLite
+  `UNIQUE`/`duplicate` department-name messages or the PostgreSQL
+  constraint name become `DuplicateDepartmentNameError`; NOT NULL/CHECK
+  failures stay plain `DatabaseError`.
+- Additive SQLite migration handles timestamp columns (which cannot be
+  added with a non-constant `CURRENT_TIMESTAMP` default) by using nullable
+  migration columns while repositories write explicit `func.now()`
+  timestamps for new rows.
+
+### Tests
+
+- SQLite (without `TEST_POSTGRES_URL`): **447 tests discovered — 431
+  passed, 16 skipped, 0 failed** (`Ran 447 tests in 68.030s`,
+  `OK (skipped=16)`).
+- Disposable PostgreSQL 17.11: **447 passed, 0 failed, 0 skipped**
+  (`Ran 447 tests in 75.274s`, `OK`); PostgreSQL integration module alone
+  ran 16 tests in 4.918s (`OK`).
+- `python -m compileall -q app tests`: exit code 0.
+- Disposable PostgreSQL container and test schemas removed after
+  verification; real `data/` database untouched.
+
+### Known limitations
+
+- Additive migrations cannot add new `ck_departments_status` /
+  `ck_employees_status` CHECK constraints to existing SQLite/PostgreSQL
+  tables; migrated schemas gain columns/defaults/indexes and retain
+  existing unique/FK protections, while validators/services enforce status
+  values. Fresh schemas enforce every CHECK constraint.
+- Legacy migrated employee/department rows receive `ACTIVE` status and
+  `NULL` description/timestamps because earlier schemas did not record them.
+- SQLite ignores `FOR UPDATE`; row-locking guarantees are verified on
+  PostgreSQL. Phase 04 adds three dedicated PostgreSQL two-thread races;
+  other concurrent combinations use the same patterns but do not have
+  separate new two-thread tests.
+- Inactive employees may still be recorded as maintenance requesters; they
+  cannot receive new equipment assignments or maintenance technician roles.
+- Department and employee models remain flat (no hierarchy/cost
+  centre/manager; single `full_name`). No GUI, HTTP API, authentication,
+  CI workflow or Phase 04 demo expansion was added.
+- Rolling back Phase 04 leaves extra nullable/defaulted columns and indexes
+  in place unless an operator performs the documented manual rollback after
+  a backup.
+
 ## [Phase 03] — 2026-12-16
 
 ### Added

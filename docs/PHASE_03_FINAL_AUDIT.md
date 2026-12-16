@@ -84,7 +84,7 @@ while services and validators continue to enforce business rules.
 | No maintenance on actively assigned equipment | maintenance checks status AND active assignment record | SQLite integration test (including corrupted status); PostgreSQL test; service tests |
 | Preserve assignment history | return updates existing row; maintenance never deletes assignment rows | SQLite integration test checks history after maintenance; PostgreSQL lifecycle test checks returned assignment history |
 | Consistent equipment status | create → `IN_REPAIR`; complete/cancel → `IN_STOCK` in same transaction; manual CRUD guards | service rollback tests; integration tests; equipment service tests; PostgreSQL full lifecycle and complete-vs-cancel |
-| Transaction/locking/DB constraints for concurrency | one transaction per workflow; `FOR UPDATE` on equipment/request rows; partial unique index; CHECK constraints | 4 PostgreSQL concurrency tests (create/create, assign/create, complete/cancel and full lifecycle); database tests |
+| Transaction/locking/DB constraints for concurrency | one transaction per workflow; `FOR UPDATE` on equipment/request rows; partial unique index; CHECK constraints | 3 PostgreSQL concurrency tests (create/create, assign/create, complete/cancel) plus full-lifecycle PostgreSQL test; database tests |
 | Validation and error contract | pure validator; service DB rules; `ValidationError`/`NotFoundError`/`DatabaseError`; narrow `DuplicateActiveMaintenanceError` translation | invalid input and rollback tests; precise error translation test on SQLite and PostgreSQL |
 | Additive safe migration | `migrate_schema`: columns, defaults, FKs, indexes; `create_all` adds event table; idempotent | SQLite legacy tests (5); PostgreSQL legacy schema migration test (1) |
 | Documentation | learning guide, completion report, final audit, CHANGELOG, README | this report and file inventory |
@@ -239,8 +239,8 @@ hidden.
 
 ## 6. Concurrency verification on PostgreSQL
 
-Four real PostgreSQL tests use separate threads, separate engines and
-`threading.Barrier` to force overlapping work:
+Three real PostgreSQL concurrency tests use separate threads, separate
+engines and `threading.Barrier` to force overlapping work:
 
 1. **Concurrent maintenance create** — two threads create a request for
    the same equipment; exactly one succeeds and one is rejected; exactly
@@ -253,8 +253,10 @@ Four real PostgreSQL tests use separate threads, separate engines and
    in-progress request while another cancels it; exactly one terminal
    transition wins; final status/timestamps match the winner; equipment
    returns `IN_STOCK`; event trail contains the winner only once.
-4. **Full lifecycle** — sequential lifecycle and subsequent
-   assignment/history/second cycle verification on PostgreSQL.
+
+The PostgreSQL maintenance suite also includes a sequential full-lifecycle
+test (assignment, completion, subsequent assignment, history and second
+maintenance cycle).
 
 The implementation relies on equipment-row and request-row `FOR UPDATE`
 locks plus `uq_active_maintenance_per_equipment` as the final database

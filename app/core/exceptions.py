@@ -52,3 +52,14 @@ class DatabaseError(AppError):
     do not have to know database internals. The same class is used for
     SQLite and PostgreSQL.
     """
+
+
+class DuplicateActiveAssignmentError(DatabaseError):
+    """Raised when an equipment item already has an open assignment.
+
+    The partial unique index ``uq_active_assignment_per_equipment`` is
+    the final authority for this rule. This subclass lets the assignment
+    service translate only that specific conflict into a friendly
+    validation message, instead of hiding unrelated foreign-key or CHECK
+    failures behind an "already assigned" message.
+    """

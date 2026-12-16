@@ -5,6 +5,13 @@
 **Date:** 2026-12-13
 **Branch:** `feature/phase-02-assignment-management`
 
+> **Post-audit update (2026-12-13):** The independent
+> [final Phase 02 audit](docs/PHASE_02_FINAL_AUDIT.md) reran the complete
+> suite against a disposable PostgreSQL 17 instance: **192 tests passed**,
+> including both PostgreSQL integration tests. The "not tested" PostgreSQL
+> statements and the 181-test counts below describe the earlier completion
+> snapshot; the final audit is authoritative.
+
 ---
 
 ## 1. Executive summary

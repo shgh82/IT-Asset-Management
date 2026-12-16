@@ -195,6 +195,26 @@ class ValidateReturnDataTests(unittest.TestCase):
                 },
             )
 
+    def test_same_day_return_before_assignment_time_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            validate_return_data(
+                saved_assignment(),
+                {
+                    "returned_at": "2025-01-10 08:59:59",
+                    "condition_at_return": "GOOD",
+                },
+            )
+
+    def test_return_at_exact_assignment_time_is_allowed(self):
+        result = validate_return_data(
+            saved_assignment(),
+            {
+                "returned_at": "2025-01-10 09:00:00",
+                "condition_at_return": "GOOD",
+            },
+        )
+        self.assertEqual(result["returned_at"], "2025-01-10 09:00:00")
+
     def test_unknown_field_and_status_are_rejected(self):
         with self.assertRaises(ValidationError):
             validate_return_data(
@@ -218,9 +238,14 @@ class PublicIdAndDateTests(unittest.TestCase):
     def test_validate_assignment_id(self):
         self.assertEqual(validate_assignment_id(5), 5)
         self.assertEqual(validate_assignment_id("5"), 5)
+        self.assertEqual(validate_assignment_id(5, "equipment_id"), 5)
         for value in (0, -1, "abc", None, True):
             with self.assertRaises(ValidationError):
                 validate_assignment_id(value)
+
+    def test_validate_assignment_id_uses_the_given_field_name(self):
+        with self.assertRaisesRegex(ValidationError, "equipment_id"):
+            validate_assignment_id(0, "equipment_id")
 
     def test_validate_report_date(self):
         self.assertEqual(

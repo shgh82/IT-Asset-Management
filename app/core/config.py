@@ -16,8 +16,10 @@ credentials must never be committed to Git (``.env`` is ignored).
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from app.core.exceptions import ConfigurationError
 
@@ -71,14 +73,24 @@ class AppConfig:
         return self.environment == PRODUCTION_ENVIRONMENT
 
     @property
+    def database_backend(self) -> Optional[str]:
+        """Return the SQLAlchemy backend name, or ``None`` for an invalid URL."""
+        try:
+            return make_url(self.database_url).get_backend_name()
+        except (ArgumentError, ValueError):
+            # An invalid URL is reported by Database.__init__ with a
+            # clearer message when a connection is first opened.
+            return None
+
+    @property
     def is_sqlite(self) -> bool:
         """Return ``True`` when the configured database is SQLite."""
-        try:
-            return make_url(self.database_url).get_backend_name() == "sqlite"
-        except Exception:
-            # An invalid URL is reported by Database.__init__ with a
-            # clearer message; here we simply treat it as non-SQLite.
-            return False
+        return self.database_backend == "sqlite"
+
+    @property
+    def is_postgresql(self) -> bool:
+        """Return ``True`` when the configured database is PostgreSQL."""
+        return self.database_backend == "postgresql"
 
     def __repr__(self) -> str:
         """Hide the database password when a config object is printed.
@@ -91,7 +103,7 @@ class AppConfig:
             safe_url = make_url(self.database_url).render_as_string(
                 hide_password=True
             )
-        except Exception:
+        except (ArgumentError, ValueError):
             safe_url = "<invalid database URL>"
         return (
             f"AppConfig(environment={self.environment!r}, "
@@ -157,8 +169,9 @@ def load_config() -> AppConfig:
     3. the default SQLite file in ``data/``.
 
     Production is protected: a production configuration that would use
-    SQLite raises ``ConfigurationError`` instead of silently running the
-    central application on a local file.
+    anything other than PostgreSQL raises ``ConfigurationError`` instead
+    of silently running the central application on a local file or an
+    unsupported database backend.
     """
     project_root = Path(__file__).resolve().parents[2]
     _load_dotenv_file(project_root / ".env")
@@ -180,11 +193,11 @@ def load_config() -> AppConfig:
 
     config = AppConfig(database_url=database_url, environment=environment)
 
-    if config.is_production and config.is_sqlite:
+    if config.is_production and not config.is_postgresql:
         raise ConfigurationError(
             "Production requires PostgreSQL. Set DATABASE_URL to a "
-            "postgresql+psycopg:// URL; SQLite is only allowed for "
-            "development and tests."
+            "postgresql+psycopg:// URL; SQLite and other database "
+            "backends are only allowed for development and tests."
         )
 
     return config

@@ -15,7 +15,11 @@ from dataclasses import replace
 from typing import Optional
 
 from app.core.database import Database
-from app.core.exceptions import DatabaseError, NotFoundError, ValidationError
+from app.core.exceptions import (
+    DuplicateActiveAssignmentError,
+    NotFoundError,
+    ValidationError,
+)
 from app.models.assignment import Assignment, AssignmentDetails
 from app.models.equipment import Equipment, EquipmentStatus
 from app.repositories.assignment_repository import AssignmentRepository
@@ -66,7 +70,7 @@ class AssignmentService:
         assignment record can never exist without the matching equipment
         status (and vice versa).
         """
-        normalized = validate_new_assignment(dict(data))
+        normalized = validate_new_assignment(data)
 
         with self._database.transaction() as connection:
             employee = self._employees.get(
@@ -112,10 +116,11 @@ class AssignmentService:
                 saved_assignment = self._assignments.add(
                     new_assignment, connection=connection
                 )
-            except DatabaseError as error:
+            except DuplicateActiveAssignmentError as error:
                 # The partial unique index is the final protection against
-                # two concurrent requests. Translate that technical error
-                # into a message a user can understand.
+                # two concurrent requests. Translate only that specific
+                # conflict; foreign-key or CHECK failures must stay
+                # visible as DatabaseError instead of being mislabelled.
                 raise ValidationError(
                     f"Equipment '{equipment_item.asset_code}' is already "
                     f"assigned to an employee."
@@ -156,7 +161,7 @@ class AssignmentService:
                     f"{assignment.returned_at}."
                 )
 
-            normalized = validate_return_data(assignment, dict(data))
+            normalized = validate_return_data(assignment, data)
 
             equipment_item = self._equipment.get(
                 assignment.equipment_id,
@@ -211,7 +216,7 @@ class AssignmentService:
         self, equipment_id: int
     ) -> Optional[Assignment]:
         """Return the open assignment of an equipment item, if one exists."""
-        valid_id = validate_assignment_id(equipment_id)
+        valid_id = validate_assignment_id(equipment_id, "equipment_id")
         self._get_existing_equipment(valid_id)
         return self._assignments.get_active_for_equipment(valid_id)
 
@@ -223,7 +228,7 @@ class AssignmentService:
         self, equipment_id: int
     ) -> list[AssignmentDetails]:
         """Return who used one equipment item, newest assignment first."""
-        valid_id = validate_assignment_id(equipment_id)
+        valid_id = validate_assignment_id(equipment_id, "equipment_id")
         self._get_existing_equipment(valid_id)
         return self._assignments.list_by_equipment(valid_id)
 
@@ -231,7 +236,7 @@ class AssignmentService:
         self, employee_id: int
     ) -> list[AssignmentDetails]:
         """Return everything one employee has received, newest first."""
-        valid_id = validate_assignment_id(employee_id)
+        valid_id = validate_assignment_id(employee_id, "employee_id")
         self._get_existing_employee(valid_id)
         return self._assignments.list_by_employee(valid_id)
 
@@ -239,7 +244,7 @@ class AssignmentService:
         self, employee_id: int
     ) -> list[AssignmentDetails]:
         """Return the equipment one employee currently holds."""
-        valid_id = validate_assignment_id(employee_id)
+        valid_id = validate_assignment_id(employee_id, "employee_id")
         self._get_existing_employee(valid_id)
         return self._assignments.list_active_for_employee(valid_id)
 

@@ -3,7 +3,11 @@
 import unittest
 from datetime import datetime
 
-from app.core.exceptions import DatabaseError, NotFoundError
+from app.core.exceptions import (
+    DatabaseError,
+    DuplicateActiveAssignmentError,
+    NotFoundError,
+)
 from app.models.assignment import Assignment
 from app.repositories.assignment_repository import AssignmentRepository
 from tests.support import DatabaseTestCase
@@ -59,7 +63,7 @@ class AssignmentRepositoryTestCase(DatabaseTestCase):
 
     def test_duplicate_active_assignment_is_rejected_by_database(self):
         self.repository.add(self.new_assignment())
-        with self.assertRaises(DatabaseError):
+        with self.assertRaises(DuplicateActiveAssignmentError):
             self.repository.add(
                 self.new_assignment(employee_id=self.other_employee.id)
             )

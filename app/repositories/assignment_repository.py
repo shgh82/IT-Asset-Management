@@ -17,13 +17,42 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import assignments, employees, equipment
-from app.core.exceptions import DatabaseError, NotFoundError
+from app.core.exceptions import (
+    DatabaseError,
+    DuplicateActiveAssignmentError,
+    NotFoundError,
+)
 from app.models.assignment import Assignment, AssignmentDetails
 from app.repositories.base import (
     BaseRepository,
     format_datetime,
     parse_datetime,
 )
+
+#: Name of the partial unique index that protects the "one open
+#: assignment per equipment item" rule.
+ACTIVE_ASSIGNMENT_INDEX = "uq_active_assignment_per_equipment"
+
+
+def _is_active_assignment_conflict(error: IntegrityError) -> bool:
+    """Return ``True`` only for the partial unique assignment conflict.
+
+    PostgreSQL exposes the violated constraint through ``error.orig.diag``.
+    SQLite reports the column list in the message instead. Matching both
+    shapes keeps the translation precise without depending on one driver.
+    """
+    diagnostics = getattr(error.orig, "diag", None)
+    if (
+        getattr(diagnostics, "constraint_name", None)
+        == ACTIVE_ASSIGNMENT_INDEX
+    ):
+        return True
+
+    message = str(error.orig).lower()
+    return (
+        ACTIVE_ASSIGNMENT_INDEX in message
+        or "assignments.equipment_id" in message
+    )
 
 
 def _details_select():
@@ -106,6 +135,11 @@ class AssignmentRepository(BaseRepository):
                     )
                 )
             except IntegrityError as error:
+                if _is_active_assignment_conflict(error):
+                    raise DuplicateActiveAssignmentError(
+                        "An active assignment for this equipment already "
+                        "exists."
+                    ) from error
                 raise DatabaseError(
                     f"Assignment could not be stored. Rule broken: {error}"
                 ) from error

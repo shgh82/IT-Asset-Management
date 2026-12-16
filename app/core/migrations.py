@@ -39,10 +39,23 @@ ASSIGNMENT_MIGRATION_COLUMNS = {
 #: Extra indexes for the assignment history queries. The names match the
 #: index objects declared in ``app/core/database.py``.
 ASSIGNMENT_MIGRATION_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_assignments_employee "
-    "ON assignments (employee_id)",
-    "CREATE INDEX IF NOT EXISTS idx_assignments_expected_return "
-    "ON assignments (expected_return_date)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_assignments_equipment "
+        "ON assignments (equipment_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_assignments_employee "
+        "ON assignments (employee_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_assignments_expected_return "
+        "ON assignments (expected_return_date)"
+    ),
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS "
+        "uq_active_assignment_per_equipment "
+        "ON assignments (equipment_id) WHERE returned_at IS NULL"
+    ),
 )
 
 

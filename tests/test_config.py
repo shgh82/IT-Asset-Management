@@ -25,6 +25,7 @@ class LoadConfigTests(unittest.TestCase):
         config = self.load_with_environment()
         self.assertEqual(config.environment, "development")
         self.assertTrue(config.is_sqlite)
+        self.assertFalse(config.is_postgresql)
         self.assertFalse(config.is_production)
         self.assertIn("it_asset_management.db", config.database_url)
 
@@ -54,6 +55,19 @@ class LoadConfigTests(unittest.TestCase):
                 DATABASE_URL="sqlite:///C:/temp/production.db",
             )
 
+    def test_production_with_non_postgresql_backend_is_rejected(self):
+        with self.assertRaises(ConfigurationError):
+            self.load_with_environment(
+                APP_ENV="production",
+                DATABASE_URL="mysql://user:pass@db.example.com/app",
+            )
+
+    def test_production_with_invalid_database_url_is_rejected(self):
+        with self.assertRaises(ConfigurationError):
+            self.load_with_environment(
+                APP_ENV="production", DATABASE_URL="not-a-database-url"
+            )
+
     def test_production_with_postgresql_is_accepted(self):
         config = self.load_with_environment(
             APP_ENV="production",
@@ -61,6 +75,7 @@ class LoadConfigTests(unittest.TestCase):
         )
         self.assertTrue(config.is_production)
         self.assertFalse(config.is_sqlite)
+        self.assertTrue(config.is_postgresql)
 
     def test_unknown_environment_is_rejected(self):
         with self.assertRaises(ConfigurationError):

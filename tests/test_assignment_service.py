@@ -8,7 +8,12 @@ from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import employees, equipment
-from app.core.exceptions import NotFoundError, ValidationError
+from app.core.exceptions import (
+    DatabaseError,
+    DuplicateActiveAssignmentError,
+    NotFoundError,
+    ValidationError,
+)
 from app.models.equipment import EquipmentStatus
 from app.repositories.assignment_repository import AssignmentRepository
 from app.repositories.employee_repository import EmployeeRepository
@@ -117,6 +122,34 @@ class AssignEquipmentTests(AssignmentServiceTestCase):
             EquipmentStatus.ASSIGNED.value,
         )
         self.assertEqual(first.returned_at, None)
+
+    def test_non_dict_assignment_payload_is_a_validation_error(self):
+        for payload in (None, "not a dict", ["equipment_id", 1]):
+            with self.assertRaises(ValidationError):
+                self.service.assign_equipment(payload)
+        self.assertEqual(
+            self.assignment_repository.list_all_details(), []
+        )
+
+    def test_duplicate_index_error_becomes_a_validation_error(self):
+        with patch.object(
+            self.assignment_repository,
+            "add",
+            side_effect=DuplicateActiveAssignmentError("simulated duplicate"),
+        ):
+            with self.assertRaisesRegex(ValidationError, "already assigned"):
+                self.assign()
+
+    def test_unrelated_database_error_is_not_misreported_as_duplicate(self):
+        with patch.object(
+            self.assignment_repository,
+            "add",
+            side_effect=DatabaseError("simulated foreign-key failure"),
+        ):
+            with self.assertRaises(DatabaseError) as context:
+                self.assign()
+        self.assertIn("foreign-key", str(context.exception))
+        self.assertNotIn("already assigned", str(context.exception))
 
     def test_second_service_instance_cannot_double_assign(self):
         self.assign()
@@ -298,6 +331,37 @@ class ReturnEquipmentTests(AssignmentServiceTestCase):
                 assignment.id,
                 self.return_data(returned_at="2025-01-01 10:00:00"),
             )
+        self.assertIsNone(
+            self.assignment_repository.get(assignment.id).returned_at
+        )
+
+    def test_same_day_return_before_assignment_time_is_rejected(self):
+        assignment = self.assign(assigned_at="2025-01-10 09:00:00")
+        with self.assertRaises(ValidationError):
+            self.service.return_equipment(
+                assignment.id,
+                self.return_data(returned_at="2025-01-10 08:00:00"),
+            )
+
+        stored = self.assignment_repository.get(assignment.id)
+        self.assertIsNone(stored.returned_at)
+        self.assertEqual(
+            self.equipment_repository.get(self.equipment.id).status,
+            EquipmentStatus.ASSIGNED.value,
+        )
+
+    def test_return_at_exact_assignment_time_is_allowed(self):
+        assignment = self.assign(assigned_at="2025-01-10 09:00:00")
+        returned = self.service.return_equipment(
+            assignment.id,
+            self.return_data(returned_at="2025-01-10 09:00:00"),
+        )
+        self.assertEqual(returned.returned_at, "2025-01-10 09:00:00")
+
+    def test_non_dict_return_payload_is_a_validation_error(self):
+        assignment = self.assign()
+        with self.assertRaises(ValidationError):
+            self.service.return_equipment(assignment.id, "not a dict")
         self.assertIsNone(
             self.assignment_repository.get(assignment.id).returned_at
         )

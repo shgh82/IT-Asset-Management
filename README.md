@@ -9,8 +9,10 @@ administrator.
 The application now supports the full assignment lifecycle (assign,
 overdue detection, return), condition tracking, per-equipment and
 per-employee history, PostgreSQL configuration for production, and a
-test suite of **181 tests** (179 executed, 2 PostgreSQL integration tests
-skipped locally because no PostgreSQL server is available). See the
+test suite of **192 tests**. All 192 pass when `TEST_POSTGRES_URL` points
+to a disposable PostgreSQL database; without it, 190 pass and the 2
+PostgreSQL integration tests skip by design. See the
+[final Phase 02 audit](docs/PHASE_02_FINAL_AUDIT.md) and the
 [Phase 02 completion report](PHASE_02_COMPLETION_REPORT.md).
 
 ## Implemented features
@@ -77,7 +79,7 @@ IT-Asset-Management/
 │       ├── equipment_service.py
 │       └── assignment_service.py
 ├── data/                        # SQLite file lives here (gitignored)
-├── tests/                       # 181 unittest tests, isolated databases
+├── tests/                       # 192 unittest tests, isolated databases
 ├── docs/                        # architecture, database, algorithms, guides
 ├── requirements.txt
 ├── .env.example
@@ -143,8 +145,9 @@ python -m app.main
 Starting the application runs `Database.initialize()`:
 
 1. `metadata.create_all()` creates any missing tables (idempotent).
-2. `migrate_schema()` checks the existing `assignments` table and adds
-   only the four new columns and two indexes.
+2. `migrate_schema()` checks the existing `assignments` table, adds the
+   four new columns, and ensures the complete assignment index set
+   (including the partial unique index).
 
 No row is deleted or rewritten. The real Phase 01 database was copied and
 upgraded during verification; the original file remained byte-identical.
@@ -156,15 +159,15 @@ See [DATABASE_DESIGN.md § Migration](docs/DATABASE_DESIGN.md#12-migration-from-
 python -m unittest discover -v
 ```
 
-Expected local result:
+Expected local result without PostgreSQL:
 
 ```
-Ran 181 tests in ...s
+Ran 192 tests in ...s
 OK (skipped=2)
 ```
 
-Every test uses its own temporary SQLite database; the application
-database in `data/` is never modified.
+Every test uses its own temporary SQLite database (or a temporary
+PostgreSQL schema); the application database in `data/` is never modified.
 
 ### Optional PostgreSQL integration tests
 
@@ -177,9 +180,10 @@ python -m unittest tests.test_postgres_integration -v
 ```
 
 Without `TEST_POSTGRES_URL` the two tests are skipped with an explicit
-reason. **Live PostgreSQL execution has not been verified in this
-environment because no PostgreSQL server is installed.** This is
-reported honestly in the completion report.
+reason. The final audit ran them successfully against a disposable
+PostgreSQL 17 container: **192 tests passed** (see
+[PHASE_02_FINAL_AUDIT.md](docs/PHASE_02_FINAL_AUDIT.md)). The container
+and its temporary schema were removed afterwards.
 
 Compile check (optional):
 
@@ -196,7 +200,7 @@ python -m compileall -q app tests
 | Assignment conditions and expected/actual dates | done |
 | Availability and duplicate-assignment protection | done (service + partial unique index) |
 | Transaction safety for assign/return | done (one transaction per workflow) |
-| PostgreSQL production configuration and driver | implemented; live server verification **not tested** locally |
+| PostgreSQL production configuration and driver | implemented and live-verified with PostgreSQL 17 |
 | SQLite development/tests | done |
 | Phase 01 database migration | done and verified on a copy of the real database |
 | Maintenance workflow | not yet (schema only — next phase) |
@@ -206,6 +210,7 @@ python -m compileall -q app tests
 
 ## Documentation
 
+- [Final Phase 02 audit](docs/PHASE_02_FINAL_AUDIT.md)
 - [Phase 02 completion report](PHASE_02_COMPLETION_REPORT.md)
 - [Phase 02 change report](docs/PHASE_02_CHANGE_REPORT.md)
 - [Phase 02 learning guide](docs/PHASE_02_LEARNING_GUIDE.md)

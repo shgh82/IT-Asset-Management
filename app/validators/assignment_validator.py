@@ -101,8 +101,11 @@ def validate_return_data(assignment: Assignment, data: dict) -> dict:
     if returned_at is None:
         returned_at = _current_utc_text()
 
-    if date.fromisoformat(returned_at[:10]) < date.fromisoformat(
-        assignment.assigned_at[:10]
+    # Compare the full timestamps, not only the dates: a return on the
+    # same day but earlier than the assignment would otherwise reach the
+    # database CHECK constraint and surface as a raw DatabaseError.
+    if datetime.fromisoformat(returned_at) < datetime.fromisoformat(
+        str(assignment.assigned_at)
     ):
         raise ValidationError(
             "returned_at must not be before the assignment's assigned_at."
@@ -115,9 +118,15 @@ def validate_return_data(assignment: Assignment, data: dict) -> dict:
     }
 
 
-def validate_assignment_id(value: object) -> int:
-    """Validate a public assignment ID used in service methods."""
-    return _positive_id(value, "assignment_id")
+def validate_assignment_id(
+    value: object, field_name: str = "assignment_id"
+) -> int:
+    """Validate a public ID used in assignment service methods.
+
+    ``field_name`` lets equipment/employee lookups report the field the
+    caller actually supplied instead of always saying ``assignment_id``.
+    """
+    return _positive_id(value, field_name)
 
 
 def validate_report_date(value: Optional[object]) -> str:

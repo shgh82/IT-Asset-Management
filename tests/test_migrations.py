@@ -157,8 +157,10 @@ class LegacyDatabaseMigrationTests(unittest.TestCase):
                 index["name"]
                 for index in inspect(connection).get_indexes("assignments")
             }
+        self.assertIn("idx_assignments_equipment", indexes)
         self.assertIn("idx_assignments_employee", indexes)
         self.assertIn("idx_assignments_expected_return", indexes)
+        self.assertIn("uq_active_assignment_per_equipment", indexes)
 
 
 if __name__ == "__main__":

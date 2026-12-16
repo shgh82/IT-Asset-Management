@@ -355,19 +355,27 @@ Remove-Item -LiteralPath $demoDb -ErrorAction SilentlyContinue
 
 ## 10. GitHub and delivery state
 
-- Remote inspected: `origin/master` and
-  `origin/feature/phase-02-assignment-management` both at `c7d45ec`
-  before Phase 03 work; no remote `feature/phase-03-maintenance-management`
-  existed.
+- Remote inspected before work: `origin/master` and
+  `origin/feature/phase-02-assignment-management` both at `c7d45ec`; no
+  remote `feature/phase-03-maintenance-management` existed.
 - Working branch created from `c7d45ec`: `feature/phase-03-maintenance-management`.
-- Delivery plan: commit changes in logical groups (schema/domain,
-  workflow implementation, tests, documentation), push the new branch
-  without force-push or history rewrite, then verify clean working tree
-  and remote branch synchronization.
+- Commits created in logical groups:
+  - `c6bef02` — `feat(maintenance): add domain model, schema and additive migration`
+  - `855373c` — `feat(maintenance): implement lifecycle, technician history and work records`
+  - `808c7bd` — `test(maintenance): verify lifecycle, constraints, migration and PostgreSQL concurrency`
+  - `e79398d` — `docs(maintenance): add Phase 03 guides, audit and delivery notes`
+- Push performed without force-push or history rewrite:
 
-**Delivery verification:** the final commit hashes, push confirmation and
-clean/remote-sync check are recorded in the final delivery update below
-and in the completion response. No history rewrite or force-push is used.
+  ```powershell
+  git push -u origin feature/phase-03-maintenance-management
+  ```
+
+  Result: new remote branch created
+  `origin/feature/phase-03-maintenance-management`, tracking configured,
+  remote at `e79398d`, `origin/master` unchanged at `c7d45ec`.
+- This audit section is updated by a small follow-up documentation commit
+  on the same branch; the final response reports the exact branch HEAD and
+  clean/remote-sync verification. No history rewrite or force-push is used.
 
 ---
 

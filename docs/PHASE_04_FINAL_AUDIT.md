@@ -495,15 +495,27 @@ docker exec it-asset-phase04-pg psql -U postgres -d it_asset_phase04_test `
 - Branch created from verified Phase 03 completion commit `4bf488f`:
   `feature/phase-04-employee-department-management`.
 - Changes were committed in logical groups and pushed to the new remote
-  branch without force-push or history rewrite. Delivery commits and
-  remote-sync evidence are recorded below after committing.
+  branch without force-push or history rewrite.
 
 ### Delivery commits
 
-_Pending commit creation; this section is updated by a follow-up
-documentation commit with exact hashes and push verification._
+- `500986e` — `feat(employee-department): add domain models, schema and additive migration`
+- `fd454af` — `feat(employee-department): implement repositories, validators, services and workflow integration`
+- `950b287` — `test(employee-department): verify workflows, constraints, migration and PostgreSQL concurrency`
+- `9353584` — `docs(employee-department): add Phase 04 guides, audit and delivery notes`
 
 ### Remote verification
 
-_Pending push; exact branch HEAD, remote tracking and clean-tree evidence
-are recorded after delivery._
+Push command:
+
+```powershell
+git push -u origin feature/phase-04-employee-department-management
+```
+
+Result: new remote branch created
+`origin/feature/phase-04-employee-department-management`, tracking
+configured, remote at `9353584`; `origin/master` remains at `c7d45ec` and
+`origin/feature/phase-03-maintenance-management` remains at `4bf488f`. No
+force-push or history rewrite was used. This audit section is updated by a
+small follow-up documentation commit on the same branch; the final
+response reports the exact branch HEAD and clean/remote-sync verification.

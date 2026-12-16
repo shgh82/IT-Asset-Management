@@ -183,20 +183,27 @@ Result: exit code 0.
 
 ### 4.6 New regression tests
 
-The suite grew from 181 to 192 tests. The 11 new tests cover:
+The suite grew from 181 to 192 tests. The 11 new test methods cover:
 
 - non-dict assignment payload → `ValidationError`;
 - non-dict return payload → `ValidationError`;
-- same-day return earlier than `assigned_at` → `ValidationError`;
-- return exactly at `assigned_at` → allowed, matching the database
-  `>=` rule;
-- production MySQL URL → `ConfigurationError`;
-- production invalid URL → `ConfigurationError`;
-- field-specific ID error message;
+- same-day return earlier than `assigned_at` → `ValidationError`
+  (validator);
+- same-day return earlier than `assigned_at` → `ValidationError`
+  (service);
+- return exactly at `assigned_at` → allowed (validator);
+- return exactly at `assigned_at` → allowed (service);
 - duplicate-index error translated to `ValidationError`;
 - unrelated `DatabaseError` not misreported as a duplicate;
-- extended migration index assertion;
-- PostgreSQL-specific duplicate classification (live probe, see §6).
+- production MySQL URL → `ConfigurationError`;
+- production invalid URL → `ConfigurationError`;
+- field-specific ID error message.
+
+Existing tests were also strengthened: the repository duplicate test now
+asserts the specific exception, the migration test asserts all four
+indexes, and the default configuration test asserts `is_postgresql` is
+false. A live PostgreSQL probe (not part of the suite) confirmed the
+duplicate classification and the distinction from a `CHECK` failure.
 
 ---
 

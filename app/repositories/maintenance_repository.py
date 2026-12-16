@@ -15,7 +15,7 @@ Two database rules protect maintenance data even under concurrent requests:
 from datetime import date, datetime, time, timedelta
 from typing import Mapping, Optional
 
-from sqlalchemy import exists, insert, or_, select, update
+from sqlalchemy import exists, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import (
@@ -367,6 +367,59 @@ class MaintenanceRepository(BaseRepository):
                 )
             ).mappings().one()
             return _row_to_event(row)
+
+    def count_active_for_technician(
+        self, technician_id: int, connection=None
+    ) -> int:
+        """Count OPEN/IN_PROGRESS requests currently assigned to a technician.
+
+        The employee service uses this before deactivation: an employee
+        responsible for active repair work must be reassigned or the
+        request closed first.
+        """
+        active_statuses = (
+            MaintenanceStatus.OPEN.value,
+            MaintenanceStatus.IN_PROGRESS.value,
+        )
+        with self._read_connection(connection) as active_connection:
+            return active_connection.execute(
+                select(func.count())
+                .select_from(maintenance_requests)
+                .where(
+                    maintenance_requests.c.assigned_technician_id
+                    == technician_id,
+                    maintenance_requests.c.status.in_(active_statuses),
+                )
+            ).scalar_one()
+
+    def count_references_by_employee(
+        self, employee_id: int, connection=None
+    ) -> int:
+        """Count maintenance rows that refer to one employee.
+
+        Both the requesting-employee and technician roles count, and the
+        append-only event history counts as well. A non-zero result means
+        the employee must be deactivated instead of physically deleted.
+        """
+        with self._read_connection(connection) as active_connection:
+            request_count = active_connection.execute(
+                select(func.count())
+                .select_from(maintenance_requests)
+                .where(
+                    or_(
+                        maintenance_requests.c.requested_by_employee_id
+                        == employee_id,
+                        maintenance_requests.c.assigned_technician_id
+                        == employee_id,
+                    )
+                )
+            ).scalar_one()
+            event_count = active_connection.execute(
+                select(func.count())
+                .select_from(maintenance_events)
+                .where(maintenance_events.c.technician_id == employee_id)
+            ).scalar_one()
+        return request_count + event_count
 
     def list_events(
         self, request_id: int, connection=None

@@ -21,6 +21,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.models.assignment import Assignment, AssignmentDetails
+from app.models.employee import EmployeeStatus
 from app.models.equipment import Equipment, EquipmentStatus
 from app.repositories.assignment_repository import AssignmentRepository
 from app.repositories.employee_repository import EmployeeRepository
@@ -61,10 +62,15 @@ class AssignmentService:
         Steps inside a single transaction:
 
         1. validate the input dictionary;
-        2. verify that the employee and equipment exist;
-        3. lock the equipment row (PostgreSQL) and check its status;
-        4. check that no open assignment already exists;
+        2. lock the equipment row (PostgreSQL) and verify it exists;
+        3. lock the employee row and require an ACTIVE employee;
+        4. check equipment availability and that no open assignment exists;
         5. insert the assignment and mark the equipment ASSIGNED.
+
+        Locks are always taken equipment first, then employee. This matches
+        the maintenance workflow's equipment-first lock order and prevents a
+        deadlock when assigning and creating maintenance for the same item
+        at the same time.
 
         If any step fails, the transaction is rolled back, so an
         assignment record can never exist without the matching equipment
@@ -73,14 +79,6 @@ class AssignmentService:
         normalized = validate_new_assignment(data)
 
         with self._database.transaction() as connection:
-            employee = self._employees.get(
-                normalized["employee_id"], connection=connection
-            )
-            if employee is None:
-                raise NotFoundError(
-                    f"No employee with id {normalized['employee_id']} exists."
-                )
-
             equipment_item = self._equipment.get(
                 normalized["equipment_id"],
                 connection=connection,
@@ -90,6 +88,23 @@ class AssignmentService:
                 raise NotFoundError(
                     f"No equipment item with id "
                     f"{normalized['equipment_id']} exists."
+                )
+
+            # Lock the employee row so a concurrent deactivation cannot
+            # happen between the ACTIVE check and the assignment insert.
+            employee = self._employees.get(
+                normalized["employee_id"],
+                connection=connection,
+                for_update=True,
+            )
+            if employee is None:
+                raise NotFoundError(
+                    f"No employee with id {normalized['employee_id']} exists."
+                )
+            if employee.status != EmployeeStatus.ACTIVE.value:
+                raise ValidationError(
+                    f"Employee '{employee.employee_code}' is inactive and "
+                    f"cannot receive new equipment assignments."
                 )
 
             self._check_equipment_is_available(equipment_item)

@@ -26,6 +26,7 @@ from app.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.models.employee import EmployeeStatus
 from app.models.equipment import Equipment, EquipmentStatus
 from app.models.maintenance import (
     ALLOWED_MAINTENANCE_TRANSITIONS,
@@ -246,9 +247,19 @@ class MaintenanceService:
                     f"maintenance request #{request.id}."
                 )
 
+            # Lock the employee row so a concurrent deactivation cannot
+            # happen between the ACTIVE check and the assignment update.
             technician = self._get_existing_employee(
-                technician_id, connection, "technician"
+                technician_id,
+                connection,
+                "technician",
+                for_update=True,
             )
+            if technician.status != EmployeeStatus.ACTIVE.value:
+                raise ValidationError(
+                    f"Employee '{technician.employee_code}' is inactive and "
+                    f"cannot be assigned as a maintenance technician."
+                )
             previous_technician_id = request.assigned_technician_id
             event_type = (
                 MaintenanceEventType.TECHNICIAN_ASSIGNED.value
@@ -600,10 +611,16 @@ class MaintenanceService:
         return equipment_item
 
     def _get_existing_employee(
-        self, employee_id: int, connection=None, description: str = "employee"
+        self,
+        employee_id: int,
+        connection=None,
+        description: str = "employee",
+        for_update: bool = False,
     ):
         """Load one employee or raise ``NotFoundError``."""
-        employee = self._employees.get(employee_id, connection=connection)
+        employee = self._employees.get(
+            employee_id, connection=connection, for_update=for_update
+        )
         if employee is None:
             raise NotFoundError(
                 f"No {description} with id {employee_id} exists."

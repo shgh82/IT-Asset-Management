@@ -13,7 +13,7 @@ assignments, even if two application requests arrive at the same time.
 
 from typing import Mapping, Optional
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import assignments, employees, equipment
@@ -287,6 +287,37 @@ class AssignmentRepository(BaseRepository):
         with self._read_connection(connection) as active_connection:
             rows = active_connection.execute(statement).mappings().all()
         return [_row_to_details(row) for row in rows]
+
+    def count_active_for_employee(
+        self, employee_id: int, connection=None
+    ) -> int:
+        """Count the equipment items one employee currently holds.
+
+        The employee service uses this before deactivation: an employee
+        with outstanding equipment must return it first.
+        """
+        with self._read_connection(connection) as active_connection:
+            return active_connection.execute(
+                select(func.count())
+                .select_from(assignments)
+                .where(
+                    assignments.c.employee_id == employee_id,
+                    assignments.c.returned_at.is_(None),
+                )
+            ).scalar_one()
+
+    def count_by_employee(self, employee_id: int, connection=None) -> int:
+        """Count every assignment row that refers to one employee.
+
+        A non-zero result means the employee has history and must be
+        deactivated instead of physically deleted.
+        """
+        with self._read_connection(connection) as active_connection:
+            return active_connection.execute(
+                select(func.count())
+                .select_from(assignments)
+                .where(assignments.c.employee_id == employee_id)
+            ).scalar_one()
 
     def list_overdue(
         self, today: str, connection=None
